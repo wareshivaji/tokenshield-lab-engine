@@ -11,12 +11,17 @@ import json
 import queue
 import threading
 import time
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .cases import PROMPT_CASES, PROMPT_SURFACES, SUITES
+from .prompts import build_prompt_body, estimate_run, evaluate_prompt_outcome, \
+                     summarise_prompt_result
+from .scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
+from .scenarios import OUTCOMES, evaluate_scenario
 from .config import LabConfig
 from .store import ExchangeStore
 from .client import Client, extract_models
@@ -34,6 +39,12 @@ VERSION = "0.1.0"
 #: The service name the Node backend reports. Identical here so the migration
 #: gate stays meaningful - this names the API contract, not the process.
 SERVICE = "tokenshield-lab-server"
+
+
+def _now_iso_utc():
+    """ISO-8601 with a trailing Z, matching JavaScript toISOString()."""
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + ("%03dZ" % (now.microsecond // 1000))
 
 _started = time.monotonic()
 _config = LabConfig()
@@ -679,3 +690,255 @@ async def governance_burst(request: Request):
         "rejectedExchangeId": rejected["id"] if rejected is not None else None,
         "firstExchangeId": first["id"] if first is not None else None,
     })
+
+
+# ── the two runners ────────────────────────────────────────────────────────
+#
+# Both stream results as they land, and both run SEQUENTIALLY. Concurrency
+# would finish sooner and tell you less: where a key has an RPM cap, a burst
+# turns half the run into 429s that have nothing to do with what was being
+# asked.
+
+DEFAULT_RUN_MODEL = "bedrock-nova-micro"
+DEFAULT_EMBED_MODEL = "bedrock-titan-embed-v2"
+
+#: Upper bound on the pace between calls, so a slider cannot stall a run for
+#: minutes.
+MAX_PACE_MS = 5000
+
+
+def _sse(event, data):
+    return "event: %s\ndata: %s\n\n" % (
+        event, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
+def _relay(work):
+    """Run `work(emit)` on a thread and stream what it emits.
+
+    `work` receives a callable taking (event, data). The generator ends when
+    work does; if the client disconnects the generator is closed, which sets the
+    stop flag work should be polling.
+    """
+    frames = queue.Queue()
+    stop = threading.Event()
+
+    def run():
+        try:
+            work(lambda event, data: frames.put((event, data)), stop)
+        except Exception as error:  # noqa: BLE001 - relayed, not swallowed
+            frames.put(("error", {"error": str(error)}))
+        finally:
+            frames.put((_RELAY_SENTINEL, None))
+
+    threading.Thread(target=run, daemon=True).start()
+
+    def emit():
+        try:
+            while True:
+                event, data = frames.get()
+                if event is _RELAY_SENTINEL:
+                    return
+                yield _sse(event, data)
+        finally:
+            stop.set()
+
+    return StreamingResponse(
+        emit(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no", "X-Lab-Impl": "python"},
+    )
+
+
+@app.post("/api/prompts/run")
+async def prompts_run(request: Request):
+    """Run prompt cases across both surfaces.
+
+    `dryRun` builds every request body and returns it WITHOUT sending, so the
+    exact bytes and the cost ceiling can be reviewed before a single token is
+    spent. Every case here reaches a provider, so being able to see what would
+    be sent is not a nicety.
+    """
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    if client.transport.secret is None:
+        return LabJSON({"error": "Prompt testing needs a credential — every case reaches a "
+                                 'provider. Pass "keyAlias".'}, status_code=400)
+
+    wanted = [c for c in (raw.get("caseIds") or []) if isinstance(c, str)]
+    cases = [c for c in PROMPT_CASES if c["id"] in wanted] if wanted else list(PROMPT_CASES)
+    if not cases:
+        return LabJSON({"error": "No matching prompt cases."}, status_code=400)
+
+    raw_surfaces = raw.get("surfaces") if isinstance(raw.get("surfaces"), list) \
+        else list(PROMPT_SURFACES)
+    surfaces = [s for s in PROMPT_SURFACES if s in raw_surfaces]
+    if not surfaces:
+        return LabJSON({"error": "No valid surfaces selected."}, status_code=400)
+
+    model = raw["model"] if isinstance(raw.get("model"), str) and raw["model"] \
+        else DEFAULT_RUN_MODEL
+    mcp_server_url = _config.mock_mcp_origin + "/mock-mcp"
+    estimate = estimate_run(cases, surfaces)
+
+    if raw.get("dryRun") is True:
+        return LabJSON({
+            "dryRun": True,
+            "model": model,
+            "estimate": estimate,
+            "requests": [
+                {
+                    "caseId": c["id"],
+                    "surface": sfc,
+                    "path": "/v1/responses" if sfc == "responses" else "/v1/chat/completions",
+                    "body": build_prompt_body(sfc, c, model, mcp_server_url),
+                }
+                for c in cases for sfc in surfaces
+            ],
+        })
+
+    def work(emit, stop):
+        emit("start", {"total": len(cases) * len(surfaces), "model": model,
+                       "estimate": estimate})
+        for c in cases:
+            if stop.is_set():
+                break
+            outcomes = []
+            for sfc in surfaces:
+                if stop.is_set():
+                    break
+                surface = surface_by_id(sfc)
+                if surface is None:
+                    continue
+                exchange = client.call(surface, build_prompt_body(sfc, c, model, mcp_server_url))
+                _store.add(exchange)
+                outcomes.append(evaluate_prompt_outcome(sfc, c, exchange))
+            if outcomes:
+                emit("result", summarise_prompt_result(c, outcomes))
+        if not stop.is_set():
+            emit("done", {"ok": True})
+
+    return _relay(work)
+
+
+#: The last completed suite report, for /api/scenarios/export. In memory only.
+_last_report = {"value": None}
+
+
+@app.post("/api/scenarios/run")
+async def scenarios_run(request: Request):
+    """Run a suite against one or more targets, streaming each result as it lands.
+
+    Two targets in one run is how the same suite becomes a comparison - the same
+    questions asked of local and prod, with the target named on every row.
+    """
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    suite_id = raw.get("suiteId") if isinstance(raw.get("suiteId"), str) else ""
+    suite = next((s for s in SUITES if s["id"] == suite_id), None)
+    if suite is None:
+        return LabJSON({"error": "Unknown suite"}, status_code=400)
+
+    raw_targets = raw.get("targets") if isinstance(raw.get("targets"), list) else []
+    if not raw_targets:
+        return LabJSON({"error": "Pick at least one target."}, status_code=400)
+
+    scenario_ids = SUITE_ORDER.get(suite["id"], [])
+    include_spending = raw.get("includeSpending") is not False
+    chosen = [
+        dict(SCENARIO_BODIES[sid], title=meta["title"])
+        for sid in scenario_ids
+        for meta in [next(m for m in suite["scenarios"] if m["id"] == sid)]
+        if include_spending or not SCENARIO_BODIES[sid]["spends"]
+    ]
+    # A suite run with no credential is never what anyone meant. Every scenario
+    # that is not deliberately `unauthenticated` would come back 401 and be
+    # reported inconclusive, which looks exactly like the gateway being
+    # unreachable. Refuse loudly instead.
+    needs_credential = any(sc.get("unauthenticated") is not True
+                           for sc in (SCENARIO_BODIES[sid] for sid in scenario_ids))
+
+    resolved = []
+    for entry in raw_targets:
+        body = entry if isinstance(entry, dict) else {}
+        target, error = _resolve_target(body)
+        if error is not None:
+            return LabJSON({"error": error}, status_code=400)
+        label = body["label"] if isinstance(body.get("label"), str) and body["label"] \
+            else target["profile"]["label"]
+        if target["secret"] is None and needs_credential:
+            return LabJSON({"error":
+                'Target "%s" has no credential, but suite "%s" needs one. Every authenticated '
+                "scenario would return 401 and be reported inconclusive, which is "
+                'indistinguishable from the gateway being down. Pass "keyAlias".'
+                % (label, suite["id"])}, status_code=400)
+        resolved.append({"label": label, "target": target})
+
+    model = raw["model"] if isinstance(raw.get("model"), str) and raw["model"] \
+        else DEFAULT_RUN_MODEL
+    embed_model = raw["embedModel"] if isinstance(raw.get("embedModel"), str) \
+        and raw["embedModel"] else DEFAULT_EMBED_MODEL
+    pace_ms = min(max(int(raw["paceMs"]), 0), MAX_PACE_MS) \
+        if isinstance(raw.get("paceMs"), (int, float)) and not isinstance(raw.get("paceMs"), bool) \
+        else 0
+
+    started_at = _now_iso_utc()
+    t0 = time.time()
+
+    def work(emit, stop):
+        results = []
+        emit("start", {
+            "suiteId": suite["id"],
+            "total": len(chosen) * len(resolved),
+            "skippedSpending": len(scenario_ids) - len(chosen),
+        })
+        for entry in resolved:
+            for scenario in chosen:
+                if stop.is_set():
+                    break
+                surface = surface_by_id(scenario["surface"])
+                if surface is None:
+                    continue
+                # `unauthenticated` overrides the target's key for this one call
+                # - the front-door check has to be able to arrive without a
+                # credential.
+                unauth = scenario.get("unauthenticated") is True
+                t = entry["target"]
+                transport = Transport(
+                    profile=t["profile"],
+                    key_alias=None if unauth else t["keyAlias"],
+                    secret=None if unauth else t["secret"],
+                    scheme="none" if unauth else t["scheme"],
+                    timeout_ms=_config.timeout_ms,
+                )
+                exchange = transport.call(
+                    surface, resolve_body(scenario["body"], model, embed_model))
+                _store.add(exchange)
+                result = evaluate_scenario(scenario, suite["id"], exchange, entry["label"])
+                results.append(result)
+                emit("result", result)
+                if pace_ms > 0:
+                    time.sleep(pace_ms / 1000.0)
+
+        tally = {o: 0 for o in OUTCOMES}
+        for r in results:
+            tally[r["outcome"]] += 1
+        report = {
+            "suiteId": suite["id"],
+            "suiteTitle": suite["title"],
+            "startedAt": started_at,
+            "durationMs": int((time.time() - t0) * 1000),
+            "model": model,
+            "embedModel": embed_model,
+            "targets": [{"label": e["label"], "baseUrl": e["target"]["profile"]["baseUrl"],
+                         "keyAlias": e["target"]["keyAlias"]} for e in resolved],
+            "results": results,
+            "tally": tally,
+        }
+        _last_report["value"] = report
+        emit("done", report)
+
+    return _relay(work)

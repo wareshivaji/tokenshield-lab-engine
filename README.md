@@ -34,6 +34,10 @@ authentication of its own.
 | `POST /api/tools/loop` | `lab diff` clean on three validation paths; the spending round-trip compared structurally (see below) |
 | `POST /api/stream` | `lab diff` clean on three validation paths; the SSE parser byte-compared against the TypeScript on a fixture (see below) |
 | `POST /api/governance/burst` | `lab diff` clean, including a live 3-request burst |
+| `POST /api/prompts/run` | `lab diff` clean on the **dry run** — all 22 bodies byte-identical — plus three validation paths |
+| `POST /api/scenarios/run` | three validation paths via `lab diff`; 16 bodies byte-compared by `npm run parity`; a live free suite run matched exactly |
+
+**20 of 27 endpoints.** `bin/lab diff` runs 37 cases, all clean.
 
 **18 of 27 endpoints.** `bin/lab diff` runs 30 cases, all clean.
 
@@ -44,8 +48,20 @@ output would be theatre. The parser is gated on a RECORDED fixture instead,
 pushed through both implementations with identical read boundaries:
 
 ```bash
-cd ../tokenshield-client-sdk && npm run sse:parity
+cd ../tokenshield-client-sdk && npm run parity
 ```
+
+Two checks. The SSE one pushes a recorded byte fixture through both parsers with
+identical read boundaries. The scenario one builds all 16 scenario bodies on both
+sides with the same context and compares — `/api/scenarios/run` has no dry-run
+mode, so this is the free deterministic equivalent of the one
+`/api/prompts/run` gets for nothing.
+
+It also guards an assumption. The scenario bodies were generated with sentinel
+context values and are resolved by whole-value substitution, which is safe only
+while no body interpolates the model inside a longer string. One that did would
+show up here as a difference rather than as a confusing runtime failure months
+later.
 
 The fixture exercises every branch that has gone wrong somewhere: a frame split
 mid-JSON, a multi-byte character split across two reads (the one that bit the Go

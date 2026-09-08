@@ -14,6 +14,8 @@ reason both readers exist:
 A client written against one reads nothing from the other. Recorded as a
 divergence from the MCP specification, which uses `name`.
 """
+import json
+
 
 #: The policies the gateway reports. Anything else becomes `unknown` rather
 #: than being passed through: a policy the lab does not recognise must not
@@ -192,3 +194,205 @@ def with_wire_names(servers):
         ]
         out.append(annotated)
     return out
+
+
+# ── the transparency items on a Responses payload ──────────────────────────
+#
+# `mcp_call` and `mcp_list_tools` items exist only on Responses. On chat they
+# come back empty, which is the honest answer rather than a gap in the reader:
+# the chat path emits no transparency items at all, which is itself a finding.
+
+#: How the gateway marks a truncated tool result. Measured at ~4,032 characters
+#: against a documented 120,000 - FINDINGS F-6.
+TRUNCATION_MARKER = "truncated by the gateway"
+
+
+def read_mcp_brokered_calls(body):
+    """`output[]` items of type `mcp_call` - tools the GATEWAY ran, not the client."""
+    if not isinstance(body, dict):
+        return []
+    output = body.get("output")
+    if not isinstance(output, list):
+        return []
+    out = []
+    for raw in output:
+        if not isinstance(raw, dict) or raw.get("type") != "mcp_call":
+            continue
+        args_text = _str(raw.get("arguments"))
+        output_text = raw.get("output") if isinstance(raw.get("output"), str) else None
+        call = {
+            "id": _str(raw.get("id")),
+            "name": _str(raw.get("name")),
+            "argumentsText": args_text,
+            "serverLabel": _str(raw.get("server_label")),
+            "truncated": output_text is not None and TRUNCATION_MARKER in output_text,
+        }
+        if args_text:
+            try:
+                call["argumentsParsed"] = json.loads(args_text)
+            except (ValueError, TypeError):
+                pass  # Malformed arguments are the finding, not a crash.
+        if output_text is not None:
+            call["output"] = output_text
+        error = raw.get("error")
+        if isinstance(error, str) and error:
+            call["error"] = error
+        status = _str(raw.get("status"))
+        if status:
+            call["status"] = status
+        out.append(call)
+    return out
+
+
+def read_mcp_listings(body):
+    """`output[]` items of type `mcp_list_tools` - what the model was offered."""
+    if not isinstance(body, dict):
+        return []
+    output = body.get("output")
+    if not isinstance(output, list):
+        return []
+    out = []
+    for raw in output:
+        if not isinstance(raw, dict) or raw.get("type") != "mcp_list_tools":
+            continue
+        label = _str(raw.get("server_label"))
+        tools = []
+        for t in raw.get("tools") or []:
+            if not isinstance(t, dict):
+                continue
+            tool = {
+                "name": _str(t.get("name"), _str(t.get("tool"))),
+                # Both spellings, because the two MCP endpoints disagree already.
+                "hasInputSchema": t.get("input_schema") is not None
+                or t.get("inputSchema") is not None,
+            }
+            description = _str(t.get("description"))
+            if description:
+                tool["description"] = description
+            server_label = _str(t.get("server_label"))
+            if server_label:
+                tool["serverLabel"] = server_label
+            tools.append(tool)
+        listing = {
+            "id": _str(raw.get("id")),
+            "serverLabel": label,
+            # Split because the gateway comma-joins every server into one label.
+            # Keeping the raw value AND the split list is what lets the check
+            # below say how many were joined.
+            "serverLabels": [x.strip() for x in label.split(",") if x.strip()],
+            "tools": tools,
+        }
+        error = raw.get("error")
+        if isinstance(error, str) and error:
+            listing["error"] = error
+        status = _str(raw.get("status"))
+        if status:
+            listing["status"] = status
+        out.append(listing)
+    return out
+
+
+def offered_tool_names(body):
+    """Every tool name the model was offered, deduplicated and sorted."""
+    names = set()
+    for listing in read_mcp_listings(body):
+        for tool in listing["tools"]:
+            if tool["name"]:
+                names.add(tool["name"])
+    return sorted(names)
+
+
+def check_mcp_items(body):
+    """Divergences from the OpenAI item contract, stated in client terms."""
+    issues = []
+    listings = read_mcp_listings(body)
+    calls = read_mcp_brokered_calls(body)
+
+    for listing in listings:
+        # OpenAI server_label names ONE server, and it emits one item per
+        # server. A comma-joined value matches no server a client can look up.
+        if len(listing["serverLabels"]) > 1:
+            issues.append({
+                "kind": "server-label-is-a-list",
+                "detail": 'server_label carries %d server names joined by commas ("%s"). '
+                          "OpenAI emits one mcp_list_tools item per server with a "
+                          "single-server label, so a client resolving this value finds nothing."
+                          % (len(listing["serverLabels"]), listing["serverLabel"]),
+            })
+
+        no_schema = [t["name"] for t in listing["tools"] if not t["hasInputSchema"]]
+        if no_schema:
+            issues.append({
+                "kind": "missing-input-schema",
+                "detail": "%d of %d offered tools carry no input_schema, which OpenAI declares "
+                          "required: %s%s. The schemas do exist on /v1/mcp/tools, so a client "
+                          "rendering this listing cannot show argument shapes it could have "
+                          "been given." % (len(no_schema), len(listing["tools"]),
+                                           ", ".join(no_schema[:4]),
+                                           " and more" if len(no_schema) > 4 else ""),
+            })
+
+        # Duplicate names, from LiteLLM own regression test
+        # test_no_duplicate_mcp_tools_in_streaming_e2e. They had exactly this
+        # bug: the parent handler processed MCP tools once and the streaming
+        # iterator processed them again, so the model was offered the same tool
+        # twice. It is a brokering bug by nature - anything that assembles a
+        # tool list from more than one place can double it.
+        counts = {}
+        for tool in listing["tools"]:
+            counts[tool["name"]] = counts.get(tool["name"], 0) + 1
+        dupes = [name for name, n in counts.items() if n > 1]
+        if dupes:
+            issues.append({
+                "kind": "duplicate-tool-name",
+                "detail": "The model was offered the same tool more than once: %s. A duplicated "
+                          "name makes the model choice ambiguous and cannot be routed back to "
+                          "one server." % ", ".join(dupes),
+            })
+
+        # LiteLLM asserts name, description AND parameters on every tool handed
+        # to the model. The schema was already flagged; description was not.
+        no_desc = [t["name"] for t in listing["tools"] if not t.get("description")]
+        if no_desc:
+            issues.append({
+                "kind": "missing-description",
+                "detail": "%d offered tools carry no description: %s%s. The description is how "
+                          "the model decides whether a tool applies, so an empty one makes the "
+                          "tool near-unusable." % (len(no_desc), ", ".join(no_desc[:4]),
+                                                   " and more" if len(no_desc) > 4 else ""),
+            })
+
+        if "status" in listing:
+            issues.append({
+                "kind": "nonstandard-status",
+                "detail": 'mcp_list_tools carries status="%s"; the OpenAI item has no status '
+                          "field." % listing["status"],
+            })
+
+    for call in calls:
+        if call["truncated"]:
+            issues.append({
+                "kind": "output-truncated",
+                "detail": 'mcp_call "%s" output was truncated by the gateway at %d characters. '
+                          "The MODEL saw the truncated result, so the answer is built on less "
+                          "than the tool actually returned."
+                          % (call["name"], len(call.get("output") or "")),
+            })
+        if "status" in call:
+            issues.append({
+                "kind": "nonstandard-status",
+                "detail": 'mcp_call carries status="%s"; the OpenAI item has no status field.'
+                          % call["status"],
+            })
+
+    # Measured on a live org: a request where no tool ran carried no listing at
+    # all, though the model demonstrably had the tools. So a client cannot tell
+    # "nothing was offered" from "something was offered and not used".
+    if calls and not listings:
+        issues.append({
+            "kind": "listing-absent-though-tool-ran",
+            "detail": "A tool ran but no mcp_list_tools item was emitted, so there is no record "
+                      "of what was offered.",
+        })
+
+    return issues
