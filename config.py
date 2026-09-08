@@ -135,6 +135,23 @@ class LabConfig:
         # without a reason at least this specific.
         self.port = _int_or(os.environ.get("TSLAB_ENGINE_PORT") or raw.get("TSLAB_ENGINE_PORT"), 8801)
 
+        # Where the mock MCP server actually lives.
+        #
+        # NOT this engine. `/mock-mcp` is still served by the Node backend
+        # (packages/server/src/mockMcp.ts) and has not been migrated, so a case
+        # that points at "this process" would advertise a URL to nothing. The
+        # first Phase 3 gate run caught exactly that: the engine reported its own
+        # port for a server it does not host.
+        #
+        # Defaults to the Node backend's port. Update it - or delete it - when
+        # the mock moves, and the constant stops being a lie at the same moment
+        # it stops being needed.
+        self.mock_mcp_origin = (
+            os.environ.get("TSLAB_MOCK_MCP_ORIGIN")
+            or raw.get("TSLAB_MOCK_MCP_ORIGIN")
+            or "http://127.0.0.1:8787"
+        ).rstrip("/")
+
         self._raw_keys = raw
 
     def _load_profiles(self, raw):

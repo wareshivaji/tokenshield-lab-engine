@@ -19,6 +19,16 @@ authentication of its own.
 |---|---|
 | `GET /api/health` | `lab diff` clean vs Node, 2026-09-07 |
 | `GET /api/config` | `lab diff` clean vs Node, 2026-09-07 |
+| `GET /api/scenarios/suites` | `lab diff` clean vs Node, 2026-09-07 |
+| `GET /api/prompts/cases` | `lab diff` clean vs Node, 2026-09-07 |
+| `GET /api/runs` | `lab diff` clean, incl. `limit` clamping and junk fallback |
+| `GET /api/runs/{id}` | `lab diff` clean on the 404 path |
+| `DELETE /api/runs` | ported alongside; leaving it 404 would break the UI on switchover |
+
+The UI has been run end to end against this engine alone, with the Node backend
+stopped: Connect renders its targets, Scenarios renders all four suites at
+6/4/4/2 with the spend count computed, Prompt lab renders. One line in
+`.env.local` switches it (`TSLAB_PORT`).
 
 Check any time, with both backends running:
 
