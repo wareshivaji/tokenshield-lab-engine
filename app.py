@@ -41,13 +41,21 @@ from .tools import (extract_responses_tool_calls, extract_tool_calls,
                     looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
 
-#: Matches the Node backend's reported version. Bump both together or the gate
-#: fails for no reason.
+#: The version `/api/health` reports.
+#:
+#: Used to say "matches the Node backend's reported version, bump both together
+#: or the gate fails for no reason". There is no Node backend to match any more.
 VERSION = "0.1.0"
 
-#: The service name the Node backend reports. Identical here so the migration
-#: gate stays meaningful - this names the API contract, not the process.
-SERVICE = "tokenshield-lab-server"
+#: What `/api/health` calls this process.
+#:
+#: Was "tokenshield-lab-server" until Phase 8.3, which was correct while it
+#: had to be byte-identical to the Node backend's payload - a nicer name
+#: would have made the migration gate meaningless - and simply wrong once
+#: that backend was deleted. Safe to change because nothing renders it: the
+#: web never reads `service`, and the only thing that compared it was
+#: `lab diff`, which needs two backends and can no longer run.
+SERVICE = "tokenshield-lab-engine"
 
 
 def _now_iso_utc():

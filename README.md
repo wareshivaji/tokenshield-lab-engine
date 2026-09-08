@@ -1,8 +1,15 @@
 # The engine
 
-The probing backend that will serve the lab UI, replacing the Node/Fastify one
-endpoint at a time. Phase 2 of `docs/CONVERGENCE.md` in the sibling
-`tokenshield-client-sdk` repo.
+The lab's backend. It holds the credentials, makes the calls, decides what the
+answers mean, and serves the UI in the sibling `tokenshield-client-sdk` repo.
+
+It used to be a Node/Fastify server, replaced here one endpoint at a time under
+`docs/CONVERGENCE.md` in that repo. **That migration is complete**: as of
+2026-09-08 the Node backend is deleted and what remains of it is a single
+182-line CLI probe. All 31 endpoints are served here.
+
+**Start with the client-sdk repo's README** — it covers both halves, and the UI
+is where the output is meant to be read.
 
 ## Run it
 
@@ -13,148 +20,111 @@ python -m uvicorn engine.app:app --host 127.0.0.1 --port 8801
 Loopback only, deliberately: it reads live gateway credentials and has no
 authentication of its own.
 
-## Migrated so far
+The one thing to do first, in the client-sdk repo:
 
-| Endpoint | Gate |
+```bash
+npm run build:probe
+```
+
+Without it `/api/compare` returns **503** naming the missing file, rather than
+inventing a verdict — see below.
+
+## What is here
+
+31 endpoints, in five groups.
+
+| Group | Endpoints |
 |---|---|
-| `GET /api/health` | `lab diff` clean vs Node, 2026-09-07 |
-| `GET /api/config` | `lab diff` clean vs Node, 2026-09-07 |
-| `GET /api/scenarios/suites` | `lab diff` clean vs Node, 2026-09-07 |
-| `GET /api/prompts/cases` | `lab diff` clean vs Node, 2026-09-07 |
-| `GET /api/runs` | `lab diff` clean, incl. `limit` clamping and junk fallback |
-| `GET /api/runs/{id}` | `lab diff` clean on the 404 path |
-| `DELETE /api/runs` | ported alongside; leaving it 404 would break the UI on switchover |
-| `POST /api/exchange` | `lab diff` clean on four validation paths plus a real free gateway call |
-| `POST /api/models` | `lab diff` clean — the 53-model catalogue and the no-key 400 |
-| `POST /api/preflight` | `lab diff` clean — all six checks, live against Prod US |
-| `POST /api/mcp/browse` | `lab diff` clean — both listings, parsed and raw |
-| `POST /api/mcp/test` | `lab diff` clean on the validation path |
-| `POST /api/mcp/call` | `lab diff` clean on the validation path |
-| `POST /api/mcp/aggregate` | `lab diff` clean — JSON-RPC `tools/list` live |
-| `POST /api/tools/loop` | `lab diff` clean on three validation paths; the spending round-trip compared structurally (see below) |
-| `POST /api/stream` | `lab diff` clean on three validation paths; the SSE parser byte-compared against the TypeScript on a fixture (see below) |
-| `POST /api/governance/burst` | `lab diff` clean, including a live 3-request burst |
-| `POST /api/prompts/run` | `lab diff` clean on the **dry run** — all 22 bodies byte-identical — plus three validation paths |
-| `POST /api/scenarios/run` | three validation paths via `lab diff`; 16 bodies byte-compared by `npm run parity`; a live free suite run matched exactly |
-| `POST`/`DELETE /api/targets/profiles` | `lab diff` clean — six validation paths plus a real add / read-back / remove round trip |
-| `POST`/`DELETE /api/targets/keys` | `lab diff` clean — including that an alias is never shadowed, from either side |
-| `POST /api/keys/mint` | four validation paths via `lab diff`; no management key spent |
-| `POST /api/scenarios/export` | the nothing-to-export path via `lab diff`; a real export compared file-by-file (see below) |
-| `POST /api/governance/probe-models` | `lab diff` clean on a live two-model probe — free, since `tokens.count` generates nothing |
+| **state** | `/api/health`, `/api/config`, `/api/runs` (+ `/{id}`, DELETE) |
+| **sending** | `/api/exchange`, `/api/models`, `/api/preflight`, `/api/stream` |
+| **MCP** | `/api/mcp/{browse,test,call,aggregate}`, and the lab's own mock server at `/mock-mcp` with `/api/mock-mcp/{requests,mode,reset}` |
+| **suites** | `/api/prompts/{cases,run}`, `/api/scenarios/{suites,run,export}`, `/api/tools/loop` |
+| **governance** | `/api/keys/mint`, `/api/governance/{burst,probe-models}`, `/api/targets/{profiles,keys}` (+ DELETE) |
+| **SDK compare** | `/api/compare` — the only one that is not pure Python |
 
-**27 of 27 endpoints**, except `/api/compare` which D-6 keeps in Node. `bin/lab
-diff` runs 62 cases, all clean.
+### `/api/compare` spawns Node, and always will
 
-### Gating the export
+Convergence D-6, a decision rather than a deferral. `openai` and
+`@anthropic-ai/sdk` are npm packages, and the question that page answers is what
+a **customer's** SDK does — what their `catch` block receives, which headers
+their SDK adds, how it retries. A Python reimplementation would answer what our
+reimplementation does. Customers use both SDKs, so this is coverage.
 
-`/api/scenarios/export` writes absolute paths, so both backends target the
-**client-sdk repo's `out/`** — reports land in one place regardless of which
-backend produced them. Its filename embeds the run instant, so two runs can
-never produce the same name and `lab diff` can only gate the
-nothing-to-export-yet path.
+The split is D-7, and it is narrow: `engine/probe.py` sends a job to
+`packages/probe/src/probe.ts` on **stdin** (never argv — a credential there is
+visible to every process on the machine), and the probe performs HTTP and
+nothing else. It reports one `ProbeAttempt` per attempt with credential headers
+already masked; `exchange_from_attempt` here does the deriving —
+`classify()`, `parse_gateway_signal()`, `redact_body()`/`scrub_text()`. Those
+exist exactly once.
 
-Verified instead by running the free `mcp` suite on both, exporting from both,
-and comparing: same directory, both wrote JSON and Markdown, and the Markdown is
-**identical** once the one line carrying the run instant and duration is
-normalised.
+`ProbeUnavailable` is deliberately **not** an outcome. "The probe would not run"
+is a broken lab, and answering it as an SDK failure would put our own
+misconfiguration into the findings ledger as a gateway defect — which happened
+once, when an AWS load balancer's 403 was recorded as a gateway refusal for four
+days. It returns 503 and names the cause.
 
-**18 of 27 endpoints.** `bin/lab diff` runs 30 cases, all clean.
+### The mock MCP server
 
-### Gating a stream
+`/mock-mcp` is the lab's own MCP server, ported here in Phase 8.1a. It is the
+**instrument, not the subject**: it records precisely what arrives, so
+"did the customer's `cg-ak-` key reach a third party" is a lookup rather than a
+worry. `initialize`, `tools/list`, `tools/call`, and switches to fail or hang on
+demand.
 
-A streaming call to a real gateway is non-deterministic, so gating on live
-output would be theatre. The parser is gated on a RECORDED fixture instead,
-pushed through both implementations with identical read boundaries:
+**Where it is reachable from matters.** Against a *remote* gateway its loopback
+origin is rejected by AWS's load balancer before the gateway sees it, so a
+`declared`-mode case run against Prod measures Amazon. Against the `local`
+profile, with nothing in between, it is real coverage.
+
+## The gates
 
 ```bash
-cd ../tokenshield-client-sdk && npm run parity
+python -m pytest engine/ litellm_reference_test.py -q     # 170 tests
 ```
 
-Two checks. The SSE one pushes a recorded byte fixture through both parsers with
-identical read boundaries. The scenario one builds all 16 scenario bodies on both
-sides with the same context and compares — `/api/scenarios/run` has no dry-run
-mode, so this is the free deterministic equivalent of the one
-`/api/prompts/run` gets for nothing.
-
-It also guards an assumption. The scenario bodies were generated with sentinel
-context values and are resolved by whole-value substitution, which is safe only
-while no body interpolates the model inside a longer string. One that did would
-show up here as a difference rather than as a confusing runtime failure months
-later.
-
-The fixture exercises every branch that has gone wrong somewhere: a frame split
-mid-JSON, a multi-byte character split across two reads (the one that bit the Go
-port), CRLF terminators, an `event:` field, multi-line `data:`, a comment,
-malformed JSON, `[DONE]`, and a trailing partial. 9 frames from 10 reads,
-byte-identical.
-
-The live relay is then checked structurally. On 2026-09-07 both backends
-produced the same event kinds, contiguous frame sequences, a final `[DONE]`, the
-same status and verdict, and a recording matching what each relayed. Frame
-COUNT differed - 5 against 4 - because the provider split the same answer
-differently on two calls; both assembled to the identical text.
-
-**16 of 27 endpoints.** `bin/lab diff` runs 25 cases, all clean.
-
-### The one endpoint the differ cannot gate
-
-`/api/tools/loop` calls a model, so its output is non-deterministic and a strict
-diff would be theatre. It is gated on its validation paths and then compared
-**structurally** on a real round-trip: same surface, same offered tools, same
-turn count and kinds, same statuses and verdicts, same tool called, same local
-result. Run on 2026-09-07 both sides produced an identical structure and, as it
-happens, identical prose - the latter being luck rather than a guarantee.
-
-### Not migrating: `/api/compare`
-
-Excluded by convergence D-6, not deferred. It drives the real `openai` and
-`@anthropic-ai/sdk` npm packages, and the whole point of that page is to see
-what a vendor SDK constructs. Node keeps it, and in Phase 8 it becomes the thin
-probe of D-7.
-
-The UI has been run end to end against this engine alone, with the Node backend
-stopped: Connect renders its targets, Scenarios renders all four suites at
-6/4/4/2 with the spend count computed, Prompt lab renders. One line in
-`.env.local` switches it (`TSLAB_PORT`).
-
-Check any time, with both backends running:
+and in the client-sdk repo, with this engine running:
 
 ```bash
-cd ../tokenshield-client-sdk && bin/lab diff \
-  -a http://127.0.0.1:8787 -a-name node \
-  -b http://127.0.0.1:8801 -b-name python \
-  -cases testdata/migration-cases.json
+npm run parity     # four checks, the last of which is /api/compare
 ```
 
-An endpoint is migrated only when that exits 0. The payloads are byte-identical
-to Node's on purpose — a nicer `service` name or a bumped version would make the
-gate meaningless. Where the implementation needs to be visible it goes in a
-header: `X-Lab-Impl: python` on every response.
+**`lab diff` is retired, and that should be said plainly.** It compared this
+engine against the Node backend endpoint by endpoint and was the safety net for
+the entire migration; the last run was 80 cases, 0 differ, immediately before
+Node was deleted. `testdata/migration-cases.json` in the other repo is now a
+historical artefact — there is no second backend to diff against, and there
+never will be again.
 
-**Known gate limitation.** `lab diff` compares status and body, not headers. A
-content-type divergence (`application/json` vs `; charset=utf-8`) got through it
-on 2026-09-07 and was found by hand. If a later phase needs header comparison,
-extend the differ then rather than now — one field did not justify a second
-volatility mechanism alongside the body one.
+Two things it taught, kept because they still apply:
 
-## Not here yet, on purpose
-
-The **streaming** path — `/api/stream`, and the runners for prompts and
-scenarios. `transport.py` ports the buffered path only; `response.chunks` and
-the SSE relay are Phase 5, which is where partial UTF-8 across chunk boundaries
-and gap/timing analysis have to be got right.
-
-Also absent: `/api/stream`, `/api/prompts/run`, `/api/scenarios/run` and
-`/api/governance/burst` — the four that stream. And the stateful ones,
-`/api/targets/*`, `/api/keys/mint`, `/api/scenarios/export` and
-`/api/governance/probe-models`, which are Phase 6.
+- **It compared status and body, not headers.** A content-type divergence
+  (`application/json` vs `; charset=utf-8`) got through it on 2026-09-07 and was
+  found by hand. `LabJSON` exists to match what Node sent.
+- **It could only check the endpoints it was given.** The plan said 27 and Node
+  actually registered 31; the four `mock-mcp` routes were invisible to the gate
+  because nobody had listed them. An inventory that is asserted rather than
+  measured is not an inventory.
 
 ## Which credentials
 
 `engine/config.py` reads the **client-sdk repo's** `.env.local` by default,
 because that is where the lab's credentials already live and one store is the
-point. Override with `TSLAB_ENV_FILE`.
+point. Override with `TSLAB_ENV_FILE`. See `.env.local.example` there for every
+variable, with notes.
 
 Credentials resolve by named alias — explicit argument, then `.env.local`, then
-a `TSLAB_KEY_<ALIAS>` environment slot, then failure. There is no bare default
-(convergence D-2); `_creds.py` states the same rule for the pytest suite.
+a `TSLAB_KEY_<ALIAS>` environment slot, then **failure**. There is no bare
+default (convergence D-2); `_creds.py` states the same rule for the pytest
+suite. A lab that silently drops your credential runs unauthenticated, gets a
+401, and reports the target as down — worse than crashing.
+
+## Environment
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TSLAB_ENGINE_PORT` | 8801 | the only ambient value read, and deliberately not a credential: a port cannot authenticate as anything |
+| `TSLAB_ENV_FILE` | the sibling repo's `.env.local` | where credentials come from |
+| `TSLAB_MOCK_MCP_ORIGIN` | this engine's own origin | override to point a `declared` case at a mock in another process |
+| `TSLAB_PROBE_CMD` | `node …/packages/probe/dist/probe.js` | set to `npx tsx …/probe.ts` to drive the probe from source and skip the build |
+| `TSLAB_PROBE_JS` | — | just the script path, for a path containing spaces (no shell is involved anywhere, so `TSLAB_PROBE_CMD` is split on whitespace) |
