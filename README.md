@@ -25,6 +25,31 @@ authentication of its own.
 | `GET /api/runs/{id}` | `lab diff` clean on the 404 path |
 | `DELETE /api/runs` | ported alongside; leaving it 404 would break the UI on switchover |
 | `POST /api/exchange` | `lab diff` clean on four validation paths plus a real free gateway call |
+| `POST /api/models` | `lab diff` clean — the 53-model catalogue and the no-key 400 |
+| `POST /api/preflight` | `lab diff` clean — all six checks, live against Prod US |
+| `POST /api/mcp/browse` | `lab diff` clean — both listings, parsed and raw |
+| `POST /api/mcp/test` | `lab diff` clean on the validation path |
+| `POST /api/mcp/call` | `lab diff` clean on the validation path |
+| `POST /api/mcp/aggregate` | `lab diff` clean — JSON-RPC `tools/list` live |
+| `POST /api/tools/loop` | `lab diff` clean on three validation paths; the spending round-trip compared structurally (see below) |
+
+**16 of 27 endpoints.** `bin/lab diff` runs 25 cases, all clean.
+
+### The one endpoint the differ cannot gate
+
+`/api/tools/loop` calls a model, so its output is non-deterministic and a strict
+diff would be theatre. It is gated on its validation paths and then compared
+**structurally** on a real round-trip: same surface, same offered tools, same
+turn count and kinds, same statuses and verdicts, same tool called, same local
+result. Run on 2026-09-07 both sides produced an identical structure and, as it
+happens, identical prose - the latter being luck rather than a guarantee.
+
+### Not migrating: `/api/compare`
+
+Excluded by convergence D-6, not deferred. It drives the real `openai` and
+`@anthropic-ai/sdk` npm packages, and the whole point of that page is to see
+what a vendor SDK constructs. Node keeps it, and in Phase 8 it becomes the thin
+probe of D-7.
 
 The UI has been run end to end against this engine alone, with the Node backend
 stopped: Connect renders its targets, Scenarios renders all four suites at
@@ -58,11 +83,10 @@ scenarios. `transport.py` ports the buffered path only; `response.chunks` and
 the SSE relay are Phase 5, which is where partial UTF-8 across chunk boundaries
 and gap/timing analysis have to be got right.
 
-Also absent: the remaining gateway-calling endpoints — `/api/preflight`,
-`/api/models`, `/api/mcp/browse`, `/api/mcp/test`, `/api/mcp/call`,
-`/api/mcp/aggregate`, `/api/compare`, `/api/tools/loop`. Phase 4 was split: 4a
-built the foundation and proved it with `/api/exchange`, the one endpoint that
-exercises all of it. 4b is those eight, which are variations on it.
+Also absent: `/api/stream`, `/api/prompts/run`, `/api/scenarios/run` and
+`/api/governance/burst` — the four that stream. And the stateful ones,
+`/api/targets/*`, `/api/keys/mint`, `/api/scenarios/export` and
+`/api/governance/probe-models`, which are Phase 6.
 
 ## Which credentials
 

@@ -146,24 +146,44 @@ class Transport:
         self.timeout_ms = timeout_ms
 
     def call(self, surface, body=None, mode="raw"):
-        """Send one request to a surface and return the Exchange."""
-        url = _join_url(self.profile["baseUrl"], surface["path"])
-        method = surface["method"]
+        """Send one request to a surface SPEC and return the Exchange.
+
+        A thin wrapper over `send`, which is the primitive. The two exist
+        because most callers have a spec while the client's own methods know
+        their path directly and use surface names that are not specs at all -
+        `mcp.tools`, `mcp.servers.test`, `mcp.tools.call`.
+        """
+        return self.send(
+            surface["id"], surface["method"], surface["path"], body=body, mode=mode
+        )
+
+    def send(self, surface_id, method, path, body=None, accept="application/json",
+             mode="raw", timeout_ms=None, auth=None):
+        """Send one request and return the Exchange.
+
+        `auth="none"` sends no credential regardless of how this transport was
+        configured. The unauthenticated probes - /health, HEAD /, metrics - run
+        on the same transport as authenticated calls, and attaching a key to
+        them would both be wrong and make the exchange log claim a credential
+        was used where none was.
+        """
+        scheme = "none" if auth == "none" else self.scheme
+        url = _join_url(self.profile["baseUrl"], path)
 
         body_text = None
         if body is not None and method != "GET":
             body_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
-        outgoing = {"Accept": "application/json", "User-Agent": _LAB_USER_AGENT}
+        outgoing = {"Accept": accept, "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
-        outgoing.update(_auth_header_for(self.scheme, self.secret))
+        outgoing.update(_auth_header_for(scheme, self.secret))
 
         # A credential was only actually presented if a scheme carried it. The
         # unauthenticated probes run on the same transport as authenticated
         # ones, and recording them as "used key X" would be a lie the exchange
         # log then repeats.
-        credential_sent = self.scheme != "none" and bool(self.secret)
+        credential_sent = scheme != "none" and bool(self.secret)
 
         recorded_request = {
             "method": method,
@@ -184,18 +204,19 @@ class Transport:
             "profileLabel": self.profile["label"],
             "baseUrl": self.profile["baseUrl"],
             "keyAlias": self.key_alias if credential_sent else None,
-            "authScheme": self.scheme if credential_sent else "none",
-            "surface": surface["id"],
+            "authScheme": scheme if credential_sent else "none",
+            "surface": surface_id,
             "mode": mode,
             "request": recorded_request,
         }
 
-        return self._perform(base, url, method, outgoing, body_text)
+        return self._perform(base, url, method, outgoing, body_text,
+                             timeout_ms if timeout_ms is not None else self.timeout_ms)
 
-    def _perform(self, base, url, method, outgoing, body_text):
+    def _perform(self, base, url, method, outgoing, body_text, timeout_ms):
         started_at = _now_iso()
         t0 = time.perf_counter()
-        timeout_s = self.timeout_ms / 1000.0
+        timeout_s = timeout_ms / 1000.0
 
         try:
             # stream=True so the header arrival can be timed separately from the
@@ -248,7 +269,7 @@ class Transport:
         except requests.exceptions.RequestException as error:
             total_ms = (time.perf_counter() - t0) * 1000.0
             if isinstance(error, requests.exceptions.Timeout):
-                message = "Timed out after %dms" % self.timeout_ms
+                message = "Timed out after %dms" % timeout_ms
             else:
                 message = _describe_transport_error(error, url)
             out = dict(base)

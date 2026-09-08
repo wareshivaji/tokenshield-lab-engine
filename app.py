@@ -7,6 +7,7 @@ implementation genuinely needs to be visible, it goes in a header:
 `X-Lab-Impl: python` is set on every response, which the differ records but
 does not compare.
 """
+import json
 import time
 
 from fastapi import FastAPI
@@ -16,7 +17,12 @@ from fastapi.responses import JSONResponse
 from .cases import PROMPT_CASES, PROMPT_SURFACES, SUITES
 from .config import LabConfig
 from .store import ExchangeStore
-from .surfaces import surface_by_id
+from .client import Client, extract_models
+from .mcp import read_mcp_servers, read_mcp_tools
+from .preflight import run_preflight
+from .surfaces import read_output, surface_by_id
+from .tools import (extract_responses_tool_calls, extract_tool_calls,
+                    looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
 
 #: Matches the Node backend's reported version. Bump both together or the gate
@@ -218,3 +224,290 @@ async def exchange(request: Request):
     result = transport.call(surface, raw.get("body"))
     _store.add(result)
     return LabJSON(result)
+
+
+def _client_for(target):
+    return Client(
+        Transport(
+            profile=target["profile"],
+            key_alias=target["keyAlias"],
+            secret=target["secret"],
+            scheme=target["scheme"],
+            timeout_ms=_config.timeout_ms,
+        )
+    )
+
+
+async def _target_from(request):
+    """(client, target, error_response). Every gateway-calling endpoint starts here."""
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    target, error = _resolve_target(raw)
+    if error is not None:
+        return None, raw, LabJSON({"error": error}, status_code=400)
+    return _client_for(target), raw, None
+
+
+@app.post("/api/models")
+async def models(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    if client.transport.secret is None:
+        return LabJSON(
+            {"error": "A key is required to list the models it may use."}, status_code=400
+        )
+
+    exchange = client.list_models()
+    _store.add(exchange)
+
+    # A refused catalogue is a 200 carrying the verdict, not an error status.
+    # The caller asked "what can this key use?" and "nothing, because X" is a
+    # complete answer to that - turning it into a 4xx would make the UI show a
+    # transport failure for a working gateway.
+    if exchange["verdict"]["kind"] != "ok":
+        return LabJSON({"models": [], "exchangeId": exchange["id"],
+                        "verdict": exchange["verdict"]})
+    return LabJSON({
+        "models": extract_models((exchange.get("response") or {}).get("body")),
+        "exchangeId": exchange["id"],
+        "verdict": exchange["verdict"],
+    })
+
+
+@app.post("/api/preflight")
+async def preflight(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+
+    result = run_preflight(client, has_key=client.transport.secret is not None)
+    for ex in result["exchanges"]:
+        _store.add(ex)
+
+    # Exchanges go to the store; the response carries only their ids. Six full
+    # exchanges inline would be most of a megabyte.
+    exchanges = result.pop("exchanges")
+    result["exchangeIds"] = [e["id"] for e in exchanges]
+    return LabJSON(result)
+
+
+@app.post("/api/mcp/browse")
+async def mcp_browse(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+
+    servers = client.mcp_list_servers()
+    tools = client.mcp_list_tools()
+    _store.add(servers)
+    _store.add(tools)
+
+    def side(exchange, parser):
+        response = exchange.get("response") or {}
+        return {
+            "status": response.get("status") if response else None,
+            "verdict": exchange["verdict"],
+            "parsed": parser(response.get("body")),
+            # The raw body rides along beside the parse. A parser that returns
+            # [] on an unrecognised shape is the right behaviour for the UI, but
+            # it would leave nobody able to see WHY - so both are sent.
+            "body": response.get("body") if response.get("body") is not None else None,
+            "exchangeId": exchange["id"],
+        }
+
+    return LabJSON({
+        "servers": side(servers, read_mcp_servers),
+        "tools": side(tools, read_mcp_tools),
+    })
+
+
+@app.post("/api/mcp/test")
+async def mcp_test(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    server = raw.get("server") if isinstance(raw.get("server"), str) else ""
+    if not server:
+        return LabJSON({"error": "A server id or name is required."}, status_code=400)
+    exchange = client.mcp_test_server(server)
+    _store.add(exchange)
+    return LabJSON(exchange)
+
+
+@app.post("/api/mcp/call")
+async def mcp_call(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    server = raw.get("server") if isinstance(raw.get("server"), str) else ""
+    name = raw.get("name") if isinstance(raw.get("name"), str) else ""
+    if not server or not name:
+        return LabJSON({"error": "server and name are both required."}, status_code=400)
+    exchange = client.mcp_call_tool(server, name, raw.get("arguments") or {})
+    _store.add(exchange)
+    return LabJSON(exchange)
+
+
+@app.post("/api/mcp/aggregate")
+async def mcp_aggregate(request: Request):
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    exchange = client.mcp_aggregate(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    )
+    _store.add(exchange)
+    return LabJSON(exchange)
+
+
+@app.post("/api/tools/loop")
+async def tools_loop(request: Request):
+    """A full client-declared tool round-trip: offer, call, return the results.
+
+    SPENDS. Two model calls when the model takes the tool, one when it does not.
+    """
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+
+    model = raw.get("model") if isinstance(raw.get("model"), str) else ""
+    if not model:
+        return LabJSON({"error": "A model is required."}, status_code=400)
+
+    preset_ids = [t for t in (raw.get("tools") or ["get_weather"]) if isinstance(t, str)]
+    presets = [p for p in (tool_preset_by_id(i) for i in preset_ids) if p is not None]
+    if not presets:
+        return LabJSON({"error": "Pick at least one tool."}, status_code=400)
+
+    surface_id = "responses" if raw.get("surfaceId") == "responses" else "chat.completions"
+    on_responses = surface_id == "responses"
+    surface = surface_by_id(surface_id)
+    if surface is None:
+        return LabJSON({"error": surface_id + " surface missing"}, status_code=500)
+
+    # Sending the WRONG shape on purpose is a supported test: reusing a chat
+    # tool definition on /v1/responses is a realistic client mistake and the
+    # gateway behaviour for it is worth knowing. XOR, so the flag flips
+    # whichever shape the surface would otherwise get.
+    use_wrong_shape = raw.get("wrongToolShape") is True
+    tool_defs = [
+        p["definition"] if on_responses == use_wrong_shape else p["responsesDefinition"]
+        for p in presets
+    ]
+
+    prompt = (
+        raw["prompt"] if isinstance(raw.get("prompt"), str) and raw["prompt"]
+        else "What is the weather in Paris?"
+    )
+
+    messages = [{"role": "user", "content": prompt}]
+    body = (
+        {"model": model, "input": prompt, "max_output_tokens": 256, "tools": tool_defs}
+        if on_responses
+        else {"model": model, "messages": messages, "max_tokens": 256, "tools": tool_defs}
+    )
+    tool_choice = raw.get("toolChoice")
+    if isinstance(tool_choice, str) and tool_choice != "auto":
+        # A named choice is {type, function:{name}}; none/required are bare
+        # strings. Passed through exactly as a client would send them.
+        body["tool_choice"] = (
+            tool_choice if tool_choice in ("none", "required")
+            else {"type": "function", "function": {"name": tool_choice}}
+        )
+
+    turns = []
+    offered = [p["id"] for p in presets]
+
+    first = client.call(surface, body)
+    _store.add(first)
+    first_body = (first.get("response") or {}).get("body")
+    turns.append(summarise_turn(1, "request", first,
+                                read_output(surface_id, first_body).get("text"), surface_id))
+
+    calls = (extract_responses_tool_calls(first_body) if on_responses
+             else extract_tool_calls(first_body))
+    executed = []
+
+    if calls:
+        # Echo the assistant turn back verbatim, then one tool message per call -
+        # exactly the shape the OpenAI SDK builds.
+        assistant_message = None
+        if isinstance(first_body, dict):
+            choices = first_body.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                assistant_message = choices[0].get("message")
+        if not on_responses and assistant_message is not None:
+            messages.append(assistant_message)
+
+        for call in calls:
+            preset = tool_preset_by_id(call["name"])
+            result = (preset["run"](call.get("argumentsParsed")) if preset is not None
+                      else {"error": "no local implementation for %s" % call["name"]})
+            executed.append({"name": call["name"], "result": result})
+            if not on_responses:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                })
+
+        # Responses carries the conversation as input[] items keyed by call_id,
+        # not as chat messages. Echo the gateway OWN output items back verbatim
+        # rather than rebuilding them: reconstructing by hand dropped the id and
+        # status the gateway had assigned and the continuation was refused.
+        # Rebuilding a payload the server just sent you tests your own guess
+        # rather than the gateway.
+        prior_output = []
+        if isinstance(first_body, dict) and isinstance(first_body.get("output"), list):
+            prior_output = first_body["output"]
+
+        if on_responses:
+            follow_up = {
+                "model": model,
+                "input": [
+                    # The EXPLICIT message form, not the shorthand {role, content}.
+                    # Measured: the shorthand is accepted alone and silently
+                    # dropped once tool items are present, after which the
+                    # gateway answers "A conversation must start with a user
+                    # message" about a request that contained one. FINDINGS F-2 -
+                    # this is the workaround, and the scenario keeps the bug
+                    # itself under test.
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": prompt}]},
+                ] + list(prior_output) + [
+                    {"type": "function_call_output", "call_id": c["id"],
+                     "output": json.dumps(
+                         executed[i]["result"] if i < len(executed) else {},
+                         ensure_ascii=False, separators=(",", ":"))}
+                    for i, c in enumerate(calls)
+                ],
+                "max_output_tokens": 256,
+                "tools": tool_defs,
+            }
+        else:
+            follow_up = {"model": model, "messages": messages,
+                         "max_tokens": 256, "tools": tool_defs}
+
+        second = client.call(surface, follow_up)
+        _store.add(second)
+        second_body = (second.get("response") or {}).get("body")
+        turns.append(summarise_turn(2, "tool-results", second,
+                                    read_output(surface_id, second_body).get("text"),
+                                    surface_id))
+
+    final_text = turns[-1].get("text") if turns else None
+    return LabJSON({
+        "surfaceId": surface_id,
+        "wrongToolShape": use_wrong_shape,
+        "turns": turns,
+        "offered": offered,
+        "executed": executed,
+        "calledNothing": len(calls) == 0,
+        # The swallow: offered tools, answered with prose, and the prose looks
+        # like the gateway own "unknown tool" reply fed back to the model rather
+        # than returned to us.
+        "swallowed": len(calls) == 0 and looks_swallowed(final_text, offered),
+        "finalText": final_text if final_text is not None else None,
+    })

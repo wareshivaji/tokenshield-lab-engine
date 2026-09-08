@@ -34,3 +34,119 @@ _BY_ID = {s["id"]: s for s in SURFACES}
 
 def surface_by_id(surface_id):
     return _BY_ID.get(surface_id)
+
+
+# ── reading a surface's output ──────────────────────────────────────────────
+
+
+def _str(value):
+    return value if isinstance(value, str) else None
+
+
+def _join_content_parts(parts):
+    if not isinstance(parts, list):
+        return None
+    texts = [_str(p.get("text")) for p in parts if isinstance(p, dict)]
+    texts = [t for t in texts if t is not None]
+    return "".join(texts) if texts else None
+
+
+def read_output(surface_id, body):
+    """The assistant text, or a note when a surface produces none.
+
+    Per-surface because the payloads have nothing in common: chat nests text
+    under `choices[0].message.content`, Responses offers either a convenience
+    `output_text` or the structured `output[].content[].text`, and the token
+    counter has no text at all.
+    """
+    if not isinstance(body, dict):
+        return {}
+
+    if surface_id == "chat.completions":
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return {}
+        first = choices[0]
+        if not isinstance(first, dict):
+            return {}
+        message = first.get("message")
+        text = None
+        if isinstance(message, dict):
+            text = _str(message.get("content"))
+            if text is None:
+                text = _join_content_parts(message.get("content"))
+        out = {}
+        if text is not None:
+            out["text"] = text
+        finish = _str(first.get("finish_reason"))
+        if finish is not None:
+            out["finishReason"] = finish
+        if len(choices) > 1:
+            # Said out loud rather than silently dropped: the gateway returning
+            # more than one choice when `n` was not honoured is a finding.
+            out["note"] = "%d choices returned; showing the first." % len(choices)
+        return out
+
+    if surface_id == "responses":
+        direct = _str(body.get("output_text"))
+        if direct is not None:
+            return {"text": direct}
+        output = body.get("output")
+        if isinstance(output, list):
+            chunks = []
+            for item in output:
+                if not isinstance(item, dict):
+                    continue
+                joined = _join_content_parts(item.get("content"))
+                if joined is not None:
+                    chunks.append(joined)
+            if chunks:
+                return {"text": "".join(chunks)}
+        status = _str(body.get("status"))
+        return {"note": "status: %s" % status} if status is not None else {}
+
+    if surface_id == "tokens.count":
+        for key in ("input_tokens", "token_count", "tokens", "count", "total_tokens"):
+            value = body.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return {"note": "%s: %s" % (key, value)}
+        return {}
+
+    return {}
+
+
+def read_usage(body):
+    """Token usage, normalised across naming schemes.
+
+    OpenAI reports prompt/completion, Anthropic reports input/output. The
+    console shows one row either way, and `raw` keeps whatever else the gateway
+    sent so the inspector can show fields this function does not know about.
+    """
+    if not isinstance(body, dict):
+        return None
+    usage = body.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def num(key):
+        v = usage.get(key)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    inp = num("prompt_tokens")
+    if inp is None:
+        inp = num("input_tokens")
+    out = num("completion_tokens")
+    if out is None:
+        out = num("output_tokens")
+    total = num("total_tokens")
+    if total is None and inp is not None and out is not None:
+        total = inp + out
+
+    summary = {"raw": usage}
+    if inp is not None:
+        summary["input"] = inp
+    if out is not None:
+        summary["output"] = out
+    if total is not None:
+        summary["total"] = total
+    return summary
