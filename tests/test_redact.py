@@ -140,6 +140,29 @@ def test_scrub_text_handles_empty_and_missing_secrets():
 
 def test_the_exposure_summary_reports_names_not_values():
     out = summarise_credential_exposure({"Authorization": "Bearer " + KEY, "content-type": "x"})
-    assert out["headers"] == ["authorization"]
-    assert out["kinds"] == ["api"]
+    assert out["credentialHeaders"] == ["authorization"]
+    assert out["gatewayKeyLeaked"] is True
+    assert out["leakedVia"] == ["authorization"]
     assert KEY not in repr(out)
+
+
+def test_a_gateway_key_in_a_non_credential_header_is_still_a_leak():
+    """The case the earlier Python shape could not see.
+
+    `x-forwarded-for` is not a credential header, so a summary that only
+    classifies values inside KNOWN credential headers reports nothing here -
+    which is the exact scenario the mock MCP server exists to detect.
+    """
+    out = summarise_credential_exposure({"x-forwarded-for": KEY, "content-type": "x"})
+    assert out["credentialHeaders"] == []
+    assert out["gatewayKeyLeaked"] is True
+    assert out["leakedVia"] == ["x-forwarded-for"]
+
+
+def test_a_credential_header_with_no_gateway_key_is_not_a_leak():
+    """A third-party token in `authorization` is the CORRECT thing to send an
+    MCP server. Flagging it would make the leak signal useless."""
+    out = summarise_credential_exposure({"authorization": "Bearer ghp_sometoken"})
+    assert out["credentialHeaders"] == ["authorization"]
+    assert out["gatewayKeyLeaked"] is False
+    assert out["leakedVia"] == []

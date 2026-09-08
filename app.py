@@ -7,6 +7,7 @@ implementation genuinely needs to be visible, it goes in a header:
 `X-Lab-Impl: python` is set on every response, which the differ records but
 does not compare.
 """
+import asyncio
 import json
 import pathlib
 import queue
@@ -31,6 +32,7 @@ from .registry import TargetRegistry
 from .report import report_to_markdown
 from .store import ExchangeStore
 from .client import Client, extract_models
+from .mock_mcp import MockMcpServer, describe_requests, handle_rpc
 from .mcp import read_mcp_servers, read_mcp_tools
 from .preflight import run_preflight
 from .surfaces import is_streamable, read_output, surface_by_id
@@ -58,6 +60,11 @@ _store = ExchangeStore(capacity=_config.history_limit)
 #: File-declared targets plus whatever was typed this session. Everything
 #: that resolves a target goes through this, not through _config directly.
 _registry = TargetRegistry(_config)
+
+#: The lab's own MCP server. Module-level like the store and the registry,
+#: and in-memory like both: it is an instrument, and its recorded traffic is
+#: only interesting for the life of the run that produced it.
+_mock_mcp = MockMcpServer()
 
 app = FastAPI(title="tokenshield lab engine", docs_url=None, redoc_url=None)
 
@@ -1163,3 +1170,68 @@ async def probe_models(request: Request):
         results.append(ordered)
 
     return LabJSON({"results": results})
+
+
+
+# ── the lab's own MCP server ────────────────────────────────────────────────
+#
+# Ported from packages/server/src/mockMcp.ts in Phase 8.1. These four routes
+# were the LAST thing the Node backend served alone - the plan's inventory said
+# 27 endpoints and Node actually registered 31, so retiring it before this port
+# would have pointed every `declared`-mode case at nothing.
+
+
+@app.post("/mock-mcp")
+async def mock_mcp(request: Request):
+    """The MCP endpoint itself.
+
+    Bound to the same loopback interface as the rest of the lab, so it is
+    reachable by a local gateway (`MCP_TEST_ALLOW_LOOPBACK=true`) and by
+    nothing else.
+    """
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw else None
+    except ValueError:
+        # A body that is not JSON at all still has to be RECORDED - "the
+        # gateway sent us garbage" is an observation, not a reason to drop the
+        # evidence. handle_rpc answers it with a proper parse error.
+        body = None
+
+    if _mock_mcp.current_mode["hang"]:
+        # Record first, then never answer. The caller's own timeout is the
+        # thing under test, so the request must be visible in the log even
+        # though this coroutine never returns.
+        _mock_mcp.record("POST", "/mock-mcp", dict(request.headers), body,
+                         body.get("method") if isinstance(body, dict) else None)
+        await asyncio.Event().wait()
+
+    status, payload, extra = handle_rpc(_mock_mcp, dict(request.headers), body)
+    if payload is None:
+        return Response(status_code=status, headers=extra)
+    return LabJSON(payload, status_code=status, headers=extra)
+
+
+@app.get("/api/mock-mcp/requests")
+def mock_mcp_requests():
+    """What arrived, with header VALUES gone.
+
+    The origin is computed rather than hardcoded. The TypeScript hardcoded
+    `http://127.0.0.1:8787/mock-mcp`, which was true only while Node served it.
+    """
+    return LabJSON(describe_requests(
+        _mock_mcp, "http://127.0.0.1:%d/mock-mcp" % _config.port))
+
+
+@app.post("/api/mock-mcp/mode")
+async def mock_mcp_mode(request: Request):
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return LabJSON({"mode": _mock_mcp.set_mode(raw)})
+
+
+@app.post("/api/mock-mcp/reset")
+def mock_mcp_reset():
+    _mock_mcp.reset()
+    return LabJSON({"ok": True, "total": 0})

@@ -137,19 +137,25 @@ class LabConfig:
 
         # Where the mock MCP server actually lives.
         #
-        # NOT this engine. `/mock-mcp` is still served by the Node backend
-        # (packages/server/src/mockMcp.ts) and has not been migrated, so a case
-        # that points at "this process" would advertise a URL to nothing. The
-        # first Phase 3 gate run caught exactly that: the engine reported its own
-        # port for a server it does not host.
+        # THIS engine, as of Phase 8.1 (engine/mock_mcp.py). It used to be the
+        # Node backend, and the note here used to say so with an instruction
+        # attached: "update it - or delete it - when the mock moves, and the
+        # constant stops being a lie at the same moment it stops being needed."
+        # The mock has moved, so this is that update.
         #
-        # Defaults to the Node backend's port. Update it - or delete it - when
-        # the mock moves, and the constant stops being a lie at the same moment
-        # it stops being needed.
+        # Still overridable, because the useful case survives the move: pointing
+        # a `declared` case at a mock in ANOTHER process - the Node one while it
+        # still exists, or a real MCP server - without editing code.
+        #
+        # Derived from self.port rather than written out, so the two cannot
+        # disagree. The first Phase 3 gate run caught the mirror-image bug of
+        # this one: the engine advertising its own port for a server it did not
+        # host. Both failures are the same failure, which is a constant that
+        # names a process it does not control.
         self.mock_mcp_origin = (
             os.environ.get("TSLAB_MOCK_MCP_ORIGIN")
             or raw.get("TSLAB_MOCK_MCP_ORIGIN")
-            or "http://127.0.0.1:8787"
+            or "http://127.0.0.1:%d" % self.port
         ).rstrip("/")
 
         self._raw_keys = raw

@@ -139,31 +139,56 @@ def scrub_text(text, secrets):
     return out
 
 
-def summarise_credential_exposure(headers):
-    """Which credential headers were sent, and whether they look right.
+#: A gateway credential by SHAPE, anywhere in a header value.
+#:
+#: Deliberately unanchored and deliberately not compared against a known
+#: secret: any `cg-ak-`/`cg-mk-` value reaching a third party is wrong
+#: regardless of WHICH key it is, and matching on shape catches a key this lab
+#: has never seen.
+_GATEWAY_KEY_SHAPE = re.compile(r"cg-(ak|mk)-")
 
-    Reports NAMES and a verdict, never values - the point is to answer "did this
-    request carry the credential I meant?" without printing it.
+
+def summarise_credential_exposure(headers):
+    """Which credential headers arrived, and whether a gateway key leaked.
+
+    Built for the lab's own MCP server, to answer the leak LiteLLM's
+    troubleshooting guide warns about: a proxy forwarding its own API key to a
+    third-party MCP server instead of a scoped token.
+
+    Reports NAMES and a verdict, never a value. "A gateway key arrived, in the
+    authorization header" is fully actionable; handing back the key is not a
+    requirement of saying so.
+
+    TWO HEADER SETS, NOT ONE, and that is the whole point. `credentialHeaders`
+    is the headers that are credential headers BY NAME. `leakedVia` is every
+    header whose VALUE looks like a gateway key - including ones no credential
+    should ever be in. An earlier Python version only classified values inside
+    headers already known to be credential headers, so a key arriving in
+    `x-forwarded-anything` was invisible; the Phase 8.1 gate caught it when both
+    implementations were finally asked the same question.
+
+    Note that a request carrying its own `cg-ak-` key in `authorization`
+    reports `gatewayKeyLeaked: True`. That is correct here rather than a false
+    positive: the mock is a THIRD PARTY, and a gateway key reaching it is the
+    leak, whichever header carried it.
     """
-    # Lowercase ONCE and look up in the lowered map. Looking up a lowered name
-    # in the original dict returns nothing for `Authorization`, which is what
-    # every real client actually sends - so the summary reported "no credential
-    # kinds" for the commonest case. Caught by the test below.
-    lowered = {n.lower(): v for n, v in headers.items()}
-    present = sorted(n for n in lowered if is_secret_header(n))
-    shapes = []
-    for name in present:
-        raw = lowered.get(name) or ""
-        m = _HEADER_SCHEME.match(raw)
-        value = m.group(2) if m else raw
-        if value.startswith("cg-ak-"):
-            shapes.append("api")
-        elif value.startswith("cg-mk-"):
-            shapes.append("management")
-        elif value:
-            shapes.append("other")
+    credential_headers = set()
+    leaked_via = set()
+
+    # Lower each name as it is read. An earlier version built a lowered map and
+    # then looked names up in the ORIGINAL dict, which returned nothing for
+    # `Authorization` - what every real client actually sends - so the summary
+    # reported no credentials for the commonest case. Iterating and lowering in
+    # one pass makes that class of bug unrepresentable.
+    for name, value in headers.items():
+        lower = name.lower()
+        if is_secret_header(lower):
+            credential_headers.add(lower)
+        if _GATEWAY_KEY_SHAPE.search(value or ""):
+            leaked_via.add(lower)
+
     return {
-        "headers": present,
-        "kinds": sorted(set(shapes)),
-        "count": len(present),
+        "credentialHeaders": sorted(credential_headers),
+        "gatewayKeyLeaked": len(leaked_via) > 0,
+        "leakedVia": sorted(leaked_via),
     }

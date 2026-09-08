@@ -396,3 +396,59 @@ def check_mcp_items(body):
         })
 
     return issues
+
+
+# ── per-server credential headers ──────────────────────────────────────────
+#
+# Ported from packages/client/src/mcp.ts in Phase 8.1, because the mock MCP
+# server needs them and the mock had to move here before the Node backend could
+# be retired. LiteLLM addresses a per-server credential as
+# `x-mcp-{alias}-{header}`, which is ambiguous by construction: the separator
+# between alias and header is the same character that may appear inside either.
+
+MCP_AUTH_PREFIX = "x-mcp-"
+
+
+def _title_case_header(name):
+    return "-".join(
+        p[0].upper() + p[1:].lower() if p else p for p in name.split("-")
+    )
+
+
+def parse_mcp_auth_header(name):
+    """Split an `x-mcp-{alias}-{header}` name, or return None.
+
+    None for anything that is not one - including the bare legacy `x-mcp-auth`
+    and the scoping header `x-mcp-servers`, neither of which names a server.
+    Treating those as aliases would invent a server called "auth".
+    """
+    lower = name.lower()
+    if not lower.startswith(MCP_AUTH_PREFIX):
+        return None
+
+    rest = lower[len(MCP_AUTH_PREFIX):]
+    cut = rest.find("-")
+    # No separator means no header part, so no alias either.
+    if cut <= 0 or cut == len(rest) - 1:
+        return None
+
+    alias, header = rest[:cut], rest[cut + 1:]
+    return {
+        "alias": alias,
+        "header": _title_case_header(header),
+        # A hyphen in the header part is normal (`content-type`), but it also
+        # means we cannot tell whether a hyphenated ALIAS got split here.
+        # Flagged rather than guessed at.
+        "ambiguous": "-" in header,
+    }
+
+
+def group_mcp_auth_headers(headers):
+    """Group inbound headers into LiteLLM's per-server shape."""
+    out = {}
+    for name, value in headers.items():
+        parsed = parse_mcp_auth_header(name)
+        if parsed is None:
+            continue
+        out.setdefault(parsed["alias"], {})[parsed["header"]] = value
+    return out
