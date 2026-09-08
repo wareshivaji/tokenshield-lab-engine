@@ -36,8 +36,27 @@ authentication of its own.
 | `POST /api/governance/burst` | `lab diff` clean, including a live 3-request burst |
 | `POST /api/prompts/run` | `lab diff` clean on the **dry run** — all 22 bodies byte-identical — plus three validation paths |
 | `POST /api/scenarios/run` | three validation paths via `lab diff`; 16 bodies byte-compared by `npm run parity`; a live free suite run matched exactly |
+| `POST`/`DELETE /api/targets/profiles` | `lab diff` clean — six validation paths plus a real add / read-back / remove round trip |
+| `POST`/`DELETE /api/targets/keys` | `lab diff` clean — including that an alias is never shadowed, from either side |
+| `POST /api/keys/mint` | four validation paths via `lab diff`; no management key spent |
+| `POST /api/scenarios/export` | the nothing-to-export path via `lab diff`; a real export compared file-by-file (see below) |
+| `POST /api/governance/probe-models` | `lab diff` clean on a live two-model probe — free, since `tokens.count` generates nothing |
 
-**20 of 27 endpoints.** `bin/lab diff` runs 37 cases, all clean.
+**27 of 27 endpoints**, except `/api/compare` which D-6 keeps in Node. `bin/lab
+diff` runs 62 cases, all clean.
+
+### Gating the export
+
+`/api/scenarios/export` writes absolute paths, so both backends target the
+**client-sdk repo's `out/`** — reports land in one place regardless of which
+backend produced them. Its filename embeds the run instant, so two runs can
+never produce the same name and `lab diff` can only gate the
+nothing-to-export-yet path.
+
+Verified instead by running the free `mcp` suite on both, exporting from both,
+and comparing: same directory, both wrote JSON and Markdown, and the Markdown is
+**identical** once the one line carrying the run instant and duration is
+normalised.
 
 **18 of 27 endpoints.** `bin/lab diff` runs 30 cases, all clean.
 

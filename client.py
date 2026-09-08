@@ -48,6 +48,21 @@ class Client:
     def list_models(self, timeout_ms=None):
         return self.transport.send("models", "GET", "/v1/models", timeout_ms=timeout_ms)
 
+    # ── management ────────────────────────────────────────────────────────
+
+    def create_api_key(self, request, management_secret):
+        """`POST /api/v1/management/api-keys` — mint a key with a management key.
+
+        The ONLY call that presents a different credential from the transport's
+        own, hence the per-call secret. The response body carries a live key,
+        so the caller must run the exchange through `redact_minted_key` before
+        it reaches the store.
+        """
+        return self.transport.send(
+            "management.create-key", "POST", "/api/v1/management/api-keys",
+            body=request, auth="x-management-key", secret=management_secret,
+        )
+
     # ── MCP ───────────────────────────────────────────────────────────────
 
     def mcp_list_servers(self):

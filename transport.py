@@ -183,7 +183,7 @@ class Transport:
         )
 
     def send(self, surface_id, method, path, body=None, accept="application/json",
-             mode="raw", timeout_ms=None, auth=None):
+             mode="raw", timeout_ms=None, auth=None, secret=None):
         """Send one request and return the Exchange.
 
         `auth="none"` sends no credential regardless of how this transport was
@@ -192,7 +192,12 @@ class Transport:
         them would both be wrong and make the exchange log claim a credential
         was used where none was.
         """
-        scheme = "none" if auth == "none" else self.scheme
+        scheme = "none" if auth == "none" else (auth or self.scheme)
+        # A per-call secret, for the one call that presents a DIFFERENT credential
+        # from the transport's own: minting needs the management key while the
+        # target still carries the api key. Passing it here rather than building a
+        # second transport keeps the exchange attributed to the same target.
+        effective_secret = self.secret if secret is None else secret
         url = _join_url(self.profile["baseUrl"], path)
 
         body_text = None
@@ -202,13 +207,13 @@ class Transport:
         outgoing = {"Accept": accept, "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
-        outgoing.update(_auth_header_for(scheme, self.secret))
+        outgoing.update(_auth_header_for(scheme, effective_secret))
 
         # A credential was only actually presented if a scheme carried it. The
         # unauthenticated probes run on the same transport as authenticated
         # ones, and recording them as "used key X" would be a lie the exchange
         # log then repeats.
-        credential_sent = scheme != "none" and bool(self.secret)
+        credential_sent = scheme != "none" and bool(effective_secret)
 
         recorded_request = {
             "method": method,
@@ -322,6 +327,7 @@ class Transport:
         generating tokens nobody is reading.
         """
         scheme = "none" if auth == "none" else self.scheme
+        effective_secret = self.secret
         url = _join_url(self.profile["baseUrl"], path)
         effective_timeout = timeout_ms if timeout_ms is not None else self.timeout_ms
 
@@ -332,9 +338,9 @@ class Transport:
         outgoing = {"Accept": "text/event-stream", "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
-        outgoing.update(_auth_header_for(scheme, self.secret))
+        outgoing.update(_auth_header_for(scheme, effective_secret))
 
-        credential_sent = scheme != "none" and bool(self.secret)
+        credential_sent = scheme != "none" and bool(effective_secret)
         recorded_request = {
             "method": method,
             "url": url,

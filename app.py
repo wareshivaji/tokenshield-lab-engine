@@ -8,6 +8,7 @@ implementation genuinely needs to be visible, it goes in a header:
 does not compare.
 """
 import json
+import pathlib
 import queue
 import threading
 import time
@@ -23,6 +24,11 @@ from .prompts import build_prompt_body, estimate_run, evaluate_prompt_outcome, \
 from .scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
 from .scenarios import OUTCOMES, evaluate_scenario
 from .config import LabConfig
+from .governance import CROSS_PROVIDER_PROBES
+from .management import (alias_for, read_created_key, redact_minted_key,
+                         summarise_minted_key)
+from .registry import TargetRegistry
+from .report import report_to_markdown
 from .store import ExchangeStore
 from .client import Client, extract_models
 from .mcp import read_mcp_servers, read_mcp_tools
@@ -49,6 +55,9 @@ def _now_iso_utc():
 _started = time.monotonic()
 _config = LabConfig()
 _store = ExchangeStore(capacity=_config.history_limit)
+#: File-declared targets plus whatever was typed this session. Everything
+#: that resolves a target goes through this, not through _config directly.
+_registry = TargetRegistry(_config)
 
 app = FastAPI(title="tokenshield lab engine", docs_url=None, redoc_url=None)
 
@@ -89,16 +98,25 @@ def health():
                 "capacity": _store.capacity,
                 "persistence": "none (in-memory only)",
             },
-            # Zero until Phase 6 brings the session registry across. Reported
-            # rather than omitted, because the UI reads these keys.
-            "sessionTargets": {"profiles": 0, "keys": 0},
+            "sessionTargets": _registry.session_counts,
         }
     )
 
 
 @app.get("/api/config")
 def config():
-    return LabJSON(_config.public_view())
+    # From the REGISTRY, not the config: a session-added target must appear here
+    # or the UI cannot see what it just added.
+    return LabJSON({
+        "profiles": _registry.profiles(),
+        "keys": _registry.key_refs(),
+        "defaults": {"profileId": _config.default_profile_id,
+                     "keyAlias": _config.default_key_alias},
+        "warnings": list(_config.warnings),
+        "envFile": _config.env_file,
+        "envFileFound": _config.env_file_found,
+        "historyLimit": _config.history_limit,
+    })
 
 
 #: Same values as the Node backend. A request for more than MAX is clamped, not
@@ -187,7 +205,7 @@ def _resolve_target(body):
         )
 
     profile_id = body["profileId"] if isinstance(body.get("profileId"), str) else _config.default_profile_id
-    profile = _config.profile(profile_id)
+    profile = _registry.profile(profile_id)
     if profile is None:
         return None, 'Unknown profile "%s"' % profile_id
 
@@ -195,7 +213,7 @@ def _resolve_target(body):
     key_alias = raw_alias if isinstance(raw_alias, str) and raw_alias else None
     secret = None
     if key_alias is not None:
-        secret = _config.secret_for(key_alias)
+        secret = _registry.secret_for(key_alias)
         if secret is None:
             return None, 'Unknown key alias "%s"' % key_alias
 
@@ -942,3 +960,206 @@ async def scenarios_run(request: Request):
         emit("done", report)
 
     return _relay(work)
+
+
+# ── session targets ────────────────────────────────────────────────────────
+#
+# Typed into the console, held in memory, never written to disk. The key route's
+# request body carries a live credential; nothing here logs bodies, which is a
+# property worth not breaking.
+
+
+@app.post("/api/targets/profiles")
+async def add_profile(request: Request):
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    result = _registry.add_profile(label=raw.get("label"), base_url=raw.get("baseUrl"))
+    if not result["ok"]:
+        return LabJSON({"error": result["error"]}, status_code=400)
+    # FLAT, not wrapped. The gate caught this wrapped in {"profile": ...} on the
+    # first run - the UI reads the fields off the response directly.
+    return LabJSON(result["value"], status_code=201)
+
+
+@app.delete("/api/targets/profiles/{profile_id}")
+def remove_profile(profile_id: str):
+    result = _registry.remove_profile(profile_id)
+    if not result["ok"]:
+        return LabJSON({"error": result["error"]}, status_code=400)
+    return Response(status_code=204)
+
+
+@app.post("/api/targets/keys")
+async def add_key(request: Request):
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    result = _registry.add_key(alias=raw.get("alias"), secret=raw.get("secret"),
+                               kind=raw.get("kind"))
+    if not result["ok"]:
+        return LabJSON({"error": result["error"]}, status_code=400)
+    # Flat, with `warning` spread alongside rather than nested - same as the
+    # profile route, and same reason.
+    payload = dict(result["value"])
+    if result.get("warning") is not None:
+        payload["warning"] = result["warning"]
+    return LabJSON(payload, status_code=201)
+
+
+@app.delete("/api/targets/keys/{alias}")
+def remove_key(alias: str):
+    result = _registry.remove_key(alias)
+    if not result["ok"]:
+        return LabJSON({"error": result["error"]}, status_code=400)
+    return Response(status_code=204)
+
+
+# ── minting ────────────────────────────────────────────────────────────────
+
+
+@app.post("/api/keys/mint")
+async def mint_key(request: Request):
+    """Mint a disposable api key with a management key.
+
+    The only response in the tool that contains a live credential, so the
+    exchange is redacted BEFORE it reaches the store - including on the failure
+    path, where a partial body might still carry something.
+    """
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    management_alias = raw.get("managementAlias") if isinstance(raw.get("managementAlias"), str) \
+        else ""
+    management_ref = _registry.key_ref(management_alias)
+    if management_ref is None or management_ref["kind"] != "management":
+        return LabJSON({"error": "Pick a management key (cg-mk-). Add one as "
+                                 "TSLAB_MGMT_<ALIAS> or in the console."}, status_code=400)
+    management_secret = _registry.secret_for(management_alias)
+    if management_secret is None:
+        return LabJSON({"error": 'Unknown management key "%s"' % management_alias},
+                       status_code=400)
+
+    target, error = _resolve_target(raw)
+    if error is not None:
+        return LabJSON({"error": error}, status_code=400)
+
+    spec = raw.get("request")
+    if not isinstance(spec, dict):
+        return LabJSON({"error": "A key specification is required."}, status_code=400)
+    name = spec.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return LabJSON({"error": "The key needs a name."}, status_code=400)
+
+    exchange = _client_for(target).create_api_key(spec, management_secret)
+    created = read_created_key((exchange.get("response") or {}).get("body"))
+
+    # Redact BEFORE storing, always.
+    safe = redact_minted_key(exchange, created["api_key"]) if created is not None else exchange
+    _store.add(safe)
+
+    if created is None:
+        # 200 carrying the verdict rather than an error status: "it refused, and
+        # here is why" is a complete answer to "mint me a key".
+        return LabJSON({
+            "ok": False,
+            "verdict": safe["verdict"],
+            "status": (safe.get("response") or {}).get("status"),
+            "exchangeId": safe["id"],
+        })
+
+    alias = alias_for(name, {k["alias"] for k in _registry.key_refs()})
+    added = _registry.add_key(alias=alias, secret=created["api_key"], kind="api")
+    if not added["ok"]:
+        return LabJSON({"error": added["error"]}, status_code=500)
+
+    return LabJSON({
+        "ok": True,
+        "key": summarise_minted_key(alias, created, name),
+        "exchangeId": safe["id"],
+    }, status_code=201)
+
+
+# ── export ─────────────────────────────────────────────────────────────────
+
+
+@app.post("/api/scenarios/export")
+def export_report():
+    """Write the last suite report to `out/`.
+
+    The only disk write this tool performs that is not `.env.local`, and it
+    happens because someone pressed a button. JSON for machines, Markdown for a
+    ticket.
+
+    The directory is the CLIENT-SDK repo's `out/`, not this one's: reports land
+    in one place regardless of which backend produced them, and the migration
+    gate compares absolute paths.
+    """
+    report = _last_report["value"]
+    if report is None:
+        return LabJSON({"error": "Nothing to export yet."}, status_code=400)
+
+    out_dir = pathlib.Path(_config.env_file).parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = report["startedAt"].replace(":", "-").replace(".", "-")
+    base = "%s-%s" % (report["suiteId"], stamp)
+    json_path = out_dir / (base + ".json")
+    md_path = out_dir / (base + ".md")
+
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    md_path.write_text(report_to_markdown(report), encoding="utf-8")
+
+    return LabJSON({"jsonPath": str(json_path), "mdPath": str(md_path)})
+
+
+# ── model probing ──────────────────────────────────────────────────────────
+
+
+@app.post("/api/governance/probe-models")
+async def probe_models(request: Request):
+    """Which models is this key refused, and how?
+
+    Probes with `POST /v1/tokens/count`, not a completion: it takes a model and
+    generates nothing, so the probe is FREE whichever way it lands. The
+    distinction being hunted is 404 (the gateway has never heard of the model)
+    versus 403 model_not_allowed_for_key (it routes the model but this key may
+    not use it) - only the second exercises the gate. A 200 on a model absent
+    from the key's catalogue would itself be a finding: a gate not applied on
+    that surface.
+    """
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+
+    candidates = ([m for m in raw["models"] if isinstance(m, str)][:12]
+                  if isinstance(raw.get("models"), list) else list(CROSS_PROVIDER_PROBES))
+
+    surface = surface_by_id("tokens.count")
+    if surface is None:
+        return LabJSON({"error": "tokens.count surface missing"}, status_code=500)
+
+    results = []
+    for model in candidates:
+        exchange = client.call(surface, {"model": model,
+                                         "messages": [{"role": "user", "content": "x"}]})
+        _store.add(exchange)
+        entry = {
+            "model": model,
+            "status": (exchange.get("response") or {}).get("status"),
+            "verdict": exchange["verdict"]["kind"],
+            "detail": exchange["verdict"]["detail"],
+            "exchangeId": exchange["id"],
+        }
+        if exchange["verdict"].get("code") is not None:
+            entry["code"] = exchange["verdict"]["code"]
+        # `code` before `detail` in the TypeScript's spread order.
+        ordered = {"model": entry["model"], "status": entry["status"],
+                   "verdict": entry["verdict"]}
+        if "code" in entry:
+            ordered["code"] = entry["code"]
+        ordered["detail"] = entry["detail"]
+        ordered["exchangeId"] = entry["exchangeId"]
+        results.append(ordered)
+
+    return LabJSON({"results": results})
