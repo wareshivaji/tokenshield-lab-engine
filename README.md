@@ -24,6 +24,7 @@ authentication of its own.
 | `GET /api/runs` | `lab diff` clean, incl. `limit` clamping and junk fallback |
 | `GET /api/runs/{id}` | `lab diff` clean on the 404 path |
 | `DELETE /api/runs` | ported alongside; leaving it 404 would break the UI on switchover |
+| `POST /api/exchange` | `lab diff` clean on four validation paths plus a real free gateway call |
 
 The UI has been run end to end against this engine alone, with the Node backend
 stopped: Connect renders its targets, Scenarios renders all four suites at
@@ -52,9 +53,16 @@ volatility mechanism alongside the body one.
 
 ## Not here yet, on purpose
 
-`transport` and the `Exchange` record. Neither migrated endpoint touches a
-gateway, so porting them now would be building ahead of a requirement. They
-arrive in Phase 4, with the exchange path.
+The **streaming** path — `/api/stream`, and the runners for prompts and
+scenarios. `transport.py` ports the buffered path only; `response.chunks` and
+the SSE relay are Phase 5, which is where partial UTF-8 across chunk boundaries
+and gap/timing analysis have to be got right.
+
+Also absent: the remaining gateway-calling endpoints — `/api/preflight`,
+`/api/models`, `/api/mcp/browse`, `/api/mcp/test`, `/api/mcp/call`,
+`/api/mcp/aggregate`, `/api/compare`, `/api/tools/loop`. Phase 4 was split: 4a
+built the foundation and proved it with `/api/exchange`, the one endpoint that
+exercises all of it. 4b is those eight, which are variations on it.
 
 ## Which credentials
 

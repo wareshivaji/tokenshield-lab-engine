@@ -46,12 +46,46 @@ class ExchangeStore:
         return len(self._buffer)
 
 
-def summarize(exchange):
-    """The list view of an exchange.
+#: The row view's fields, in the order the TypeScript declares them. Order
+#: matters: the differ compares the serialised object, so a reordered key is a
+#: difference.
+SUMMARY_FIELDS = (
+    "id", "profileId", "profileLabel", "baseUrl", "keyAlias", "surface", "mode",
+    "method", "path", "status", "verdictKind", "envelope", "totalMs", "startedAt",
+)
 
-    Phase 4 fills this in with the real `Exchange` shape. Until then nothing can
-    be added to the store, so the only correct behaviour is to pass through
-    whatever it is handed rather than invent a summary shape that the TypeScript
-    would then have to be matched against twice.
+
+def summarize(exchange):
+    """The list view of an exchange - small enough to send hundreds of.
+
+    FLATTENED, not the whole record. This started life as a passthrough stub
+    with a comment saying Phase 4 would fill it in; the migration gate caught it
+    the moment the store first held anything, which is the outcome a deferred
+    stub should have. Returning the full Exchange would have made the history
+    endpoint send megabytes and would have broken the UI's log table, which
+    reads these exact flat fields.
+
+    `status` is None rather than absent on a transport error: the row still
+    exists and still needs a column, and a missing key would make the UI render
+    "undefined" where it should say nothing happened.
     """
-    return exchange
+    response = exchange.get("response") or {}
+    request = exchange.get("request") or {}
+    verdict = exchange.get("verdict") or {}
+    timings = exchange.get("timings") or {}
+    return {
+        "id": exchange.get("id"),
+        "profileId": exchange.get("profileId"),
+        "profileLabel": exchange.get("profileLabel"),
+        "baseUrl": exchange.get("baseUrl"),
+        "keyAlias": exchange.get("keyAlias"),
+        "surface": exchange.get("surface"),
+        "mode": exchange.get("mode"),
+        "method": request.get("method"),
+        "path": request.get("path"),
+        "status": response.get("status") if response else None,
+        "verdictKind": verdict.get("kind"),
+        "envelope": verdict.get("envelope"),
+        "totalMs": timings.get("totalMs"),
+        "startedAt": timings.get("startedAt"),
+    }

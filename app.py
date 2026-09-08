@@ -10,12 +10,14 @@ does not compare.
 import time
 
 from fastapi import FastAPI
-from fastapi import Response
+from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
 from .cases import PROMPT_CASES, PROMPT_SURFACES, SUITES
 from .config import LabConfig
 from .store import ExchangeStore
+from .surfaces import surface_by_id
+from .transport import VALID_SCHEMES, Transport
 
 #: Matches the Node backend's reported version. Bump both together or the gate
 #: fails for no reason.
@@ -144,3 +146,75 @@ def run_by_id(exchange_id: str):
 def clear_runs():
     _store.clear()
     return Response(status_code=204)
+
+
+#: Field names a caller might send instead of the right ones. Rejected rather
+#: than ignored: a caller sending {profile, key} once had both silently dropped,
+#: so the run went out with NO credential, came back 401, and the whole suite
+#: reported "inconclusive" - which reads as "the gateway is down". A lab that
+#: quietly discards your credential and then blames the target is worse than one
+#: that crashes.
+MISNAMED_TARGET_FIELDS = ("profile", "key", "keyName", "alias", "apiKey")
+
+
+def _resolve_target(body):
+    """(target, error). Never guesses at a credential."""
+    misnamed = [f for f in MISNAMED_TARGET_FIELDS if body.get(f) is not None]
+    if misnamed:
+        return None, (
+            "Unrecognised target field(s): %s. "
+            'Use "profileId" and "keyAlias" — a dropped credential would run '
+            "unauthenticated and look like an outage." % ", ".join(misnamed)
+        )
+
+    profile_id = body["profileId"] if isinstance(body.get("profileId"), str) else _config.default_profile_id
+    profile = _config.profile(profile_id)
+    if profile is None:
+        return None, 'Unknown profile "%s"' % profile_id
+
+    raw_alias = body.get("keyAlias")
+    key_alias = raw_alias if isinstance(raw_alias, str) and raw_alias else None
+    secret = None
+    if key_alias is not None:
+        secret = _config.secret_for(key_alias)
+        if secret is None:
+            return None, 'Unknown key alias "%s"' % key_alias
+
+    requested = body.get("scheme")
+    scheme = requested if isinstance(requested, str) and requested in VALID_SCHEMES else "bearer"
+    return (
+        {
+            "profile": profile,
+            "keyAlias": key_alias,
+            "secret": secret,
+            "scheme": scheme if secret is not None else "none",
+        },
+        None,
+    )
+
+
+@app.post("/api/exchange")
+async def exchange(request: Request):
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    surface_id = raw.get("surfaceId") if isinstance(raw.get("surfaceId"), str) else ""
+    surface = surface_by_id(surface_id)
+    if surface is None:
+        return LabJSON({"error": 'Unknown surface "%s"' % surface_id}, status_code=400)
+
+    target, error = _resolve_target(raw)
+    if error is not None:
+        return LabJSON({"error": error}, status_code=400)
+
+    transport = Transport(
+        profile=target["profile"],
+        key_alias=target["keyAlias"],
+        secret=target["secret"],
+        scheme=target["scheme"],
+        timeout_ms=_config.timeout_ms,
+    )
+    result = transport.call(surface, raw.get("body"))
+    _store.add(result)
+    return LabJSON(result)
