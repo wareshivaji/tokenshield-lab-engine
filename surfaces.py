@@ -173,3 +173,34 @@ STREAMABLE = frozenset(["chat.completions", "responses", "messages", "completion
 
 def is_streamable(spec):
     return spec["id"] in STREAMABLE
+
+
+# ── which client can be pointed at a surface ───────────────────────────────
+#
+# Mirrors `sdkModesFor` in packages/client/src/surfaces.ts, which lives beside
+# the other per-surface facts for the same reason this does. It moved there from
+# adapters.ts on 2026-09-08: the web imports it, and importing it from the
+# module that loads the vendor SDKs bound the browser build to them in the
+# static graph.
+
+#: Surfaces each vendor SDK can actually reach, by our surface id.
+OPENAI_SDK_SURFACES = ("chat.completions", "responses")
+
+#: Surfaces the Anthropic SDK can be pointed at.
+#:
+#: Empty since 2026-09-02: `/v1/messages` left the tested scope, so there is
+#: nowhere for that adapter to run. The adapter itself is kept - it is the only
+#: thing that can show what `@anthropic-ai/sdk` extracts from an error, and the
+#: finding it produced (a 401 on /v1/messages answered in the OPENAI envelope,
+#: so the SDK reads no type and no code) is in the ledger. Restoring the surface
+#: is the only thing needed to run it again.
+ANTHROPIC_SDK_SURFACES = ()
+
+
+def sdk_modes_for(surface_id):
+    modes = ["raw"]
+    if surface_id in OPENAI_SDK_SURFACES:
+        modes.append("openai-sdk")
+    if surface_id in ANTHROPIC_SDK_SURFACES:
+        modes.append("anthropic-sdk")
+    return modes

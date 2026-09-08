@@ -35,7 +35,8 @@ from .client import Client, extract_models
 from .mock_mcp import MockMcpServer, describe_requests, handle_rpc
 from .mcp import read_mcp_servers, read_mcp_tools
 from .preflight import run_preflight
-from .surfaces import is_streamable, read_output, surface_by_id
+from .surfaces import is_streamable, read_output, sdk_modes_for, surface_by_id
+from .probe import ProbeUnavailable, outcome_from_probe, run_probe
 from .tools import (extract_responses_tool_calls, extract_tool_calls,
                     looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
@@ -1235,3 +1236,85 @@ async def mock_mcp_mode(request: Request):
 def mock_mcp_reset():
     _mock_mcp.reset()
     return LabJSON({"ok": True, "total": 0})
+
+
+
+# ── the stock vendor SDKs, pointed at the gateway ──────────────────────────
+#
+# The last endpoint to arrive, and the only one that is not pure Python. D-6:
+# `openai` and `@anthropic-ai/sdk` are npm packages, and the question this
+# surface answers is what a CUSTOMER'S SDK does - what their `catch` block
+# receives, which headers their SDK adds, how it retries. A Python
+# reimplementation would answer what our reimplementation does. Customers use
+# both SDKs, so this is coverage rather than duplication.
+#
+# `raw` runs here, on the engine's own client. The two SDK modes run in the Node
+# probe (engine/probe.py -> packages/server/src/probe.ts), which does HTTP and
+# nothing else; the verdict, the gateway signal and the deep redaction happen on
+# this side, exactly once. D-7.
+
+
+@app.post("/api/compare")
+async def compare(request: Request):
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    surface_id = raw.get("surfaceId") if isinstance(raw.get("surfaceId"), str) else ""
+    surface = surface_by_id(surface_id)
+    if surface is None:
+        return LabJSON({"error": 'Unknown surface "%s"' % surface_id}, status_code=400)
+
+    target, error = _resolve_target(raw)
+    if error is not None:
+        return LabJSON({"error": error}, status_code=400)
+
+    allowed = sdk_modes_for(surface["id"])
+    requested = raw.get("modes") if isinstance(raw.get("modes"), list) else []
+    modes = [m for m in allowed if m in requested]
+    if not modes:
+        return LabJSON({
+            "error": "Pick at least one of: %s for %s" % (", ".join(allowed), surface["label"]),
+        }, status_code=400)
+
+    max_retries = raw.get("maxRetries")
+    if not isinstance(max_retries, (int, float)) or isinstance(max_retries, bool) \
+            or max_retries < 0 or max_retries > 5:
+        max_retries = 0
+    max_retries = int(max_retries)
+
+    outcomes = []
+    for mode in modes:
+        if mode == "raw":
+            exchange = _client_for(target).call(surface, raw.get("body"))
+            _store.add(exchange)
+            outcome = {"mode": "raw", "ok": exchange["verdict"]["kind"] == "ok"}
+            if (exchange.get("response") or {}).get("body") is not None:
+                outcome["result"] = exchange["response"]["body"]
+            outcome["attempts"] = [exchange]
+            outcome["sdkHeaders"] = []
+            outcomes.append(outcome)
+            continue
+
+        try:
+            reported = run_probe(
+                mode, surface["id"], raw.get("body"),
+                target["profile"]["baseUrl"], target["secret"],
+                max_retries=max_retries, timeout_ms=_config.timeout_ms)
+        except ProbeUnavailable as unavailable:
+            # 503, not 500 and not a fabricated outcome. "The probe would not
+            # run" is a broken lab, and reporting it as an SDK failure would
+            # put our own misconfiguration into the findings ledger as a
+            # gateway defect - which has happened once already, when an AWS
+            # load balancer's 403 was recorded as a gateway refusal for four
+            # days.
+            return LabJSON({"error": "SDK probe unavailable: %s" % unavailable},
+                           status_code=503)
+
+        outcome = outcome_from_probe(reported, target["profile"],
+                                     target["keyAlias"], target["secret"])
+        for attempt in outcome["attempts"]:
+            _store.add(attempt)
+        outcomes.append(outcome)
+
+    return LabJSON({"surfaceId": surface["id"], "outcomes": outcomes})
