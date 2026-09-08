@@ -32,6 +32,32 @@ authentication of its own.
 | `POST /api/mcp/call` | `lab diff` clean on the validation path |
 | `POST /api/mcp/aggregate` | `lab diff` clean — JSON-RPC `tools/list` live |
 | `POST /api/tools/loop` | `lab diff` clean on three validation paths; the spending round-trip compared structurally (see below) |
+| `POST /api/stream` | `lab diff` clean on three validation paths; the SSE parser byte-compared against the TypeScript on a fixture (see below) |
+| `POST /api/governance/burst` | `lab diff` clean, including a live 3-request burst |
+
+**18 of 27 endpoints.** `bin/lab diff` runs 30 cases, all clean.
+
+### Gating a stream
+
+A streaming call to a real gateway is non-deterministic, so gating on live
+output would be theatre. The parser is gated on a RECORDED fixture instead,
+pushed through both implementations with identical read boundaries:
+
+```bash
+cd ../tokenshield-client-sdk && npm run sse:parity
+```
+
+The fixture exercises every branch that has gone wrong somewhere: a frame split
+mid-JSON, a multi-byte character split across two reads (the one that bit the Go
+port), CRLF terminators, an `event:` field, multi-line `data:`, a comment,
+malformed JSON, `[DONE]`, and a trailing partial. 9 frames from 10 reads,
+byte-identical.
+
+The live relay is then checked structurally. On 2026-09-07 both backends
+produced the same event kinds, contiguous frame sequences, a final `[DONE]`, the
+same status and verdict, and a recording matching what each relayed. Frame
+COUNT differed - 5 against 4 - because the provider split the same answer
+differently on two calls; both assembled to the identical text.
 
 **16 of 27 endpoints.** `bin/lab diff` runs 25 cases, all clean.
 

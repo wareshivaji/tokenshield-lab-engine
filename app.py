@@ -8,11 +8,13 @@ implementation genuinely needs to be visible, it goes in a header:
 does not compare.
 """
 import json
+import queue
+import threading
 import time
 
 from fastapi import FastAPI
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .cases import PROMPT_CASES, PROMPT_SURFACES, SUITES
 from .config import LabConfig
@@ -20,7 +22,7 @@ from .store import ExchangeStore
 from .client import Client, extract_models
 from .mcp import read_mcp_servers, read_mcp_tools
 from .preflight import run_preflight
-from .surfaces import read_output, surface_by_id
+from .surfaces import is_streamable, read_output, surface_by_id
 from .tools import (extract_responses_tool_calls, extract_tool_calls,
                     looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
@@ -510,4 +512,170 @@ async def tools_loop(request: Request):
         # than returned to us.
         "swallowed": len(calls) == 0 and looks_swallowed(final_text, offered),
         "finalText": final_text if final_text is not None else None,
+    })
+
+
+#: Frames are forwarded as they arrive, so the queue is unbounded on purpose:
+#: dropping a frame to bound memory would corrupt the very recording the relay
+#: exists to make. A runaway stream is bounded by the request timeout instead.
+_RELAY_SENTINEL = object()
+
+
+@app.post("/api/stream")
+async def stream(request: Request):
+    """One streaming call, relayed to the browser as SSE.
+
+    TWO streams, not one: the gateway frames arrive here, get recorded with
+    their arrival times, and are re-emitted in an envelope the console parses
+    with the same reader. The recording is the reason for the hop - a browser
+    reading the gateway directly could neither see the response headers (the
+    gateway sets no ExposeHeaders) nor keep the key out of the page.
+    """
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    surface_id = raw.get("surfaceId") if isinstance(raw.get("surfaceId"), str) else ""
+    surface = surface_by_id(surface_id)
+    if surface is None:
+        return LabJSON({"error": 'Unknown surface "%s"' % surface_id}, status_code=400)
+    if not is_streamable(surface):
+        # By LABEL, not id: this string is read by a person, and the gate
+        # caught the id here on the first run.
+        return LabJSON({"error": "%s does not support streaming" % surface["label"]},
+                       status_code=400)
+
+    target, error = _resolve_target(raw)
+    if error is not None:
+        return LabJSON({"error": error}, status_code=400)
+
+    transport = Transport(
+        profile=target["profile"], key_alias=target["keyAlias"],
+        secret=target["secret"], scheme=target["scheme"], timeout_ms=_config.timeout_ms,
+    )
+
+    frames = queue.Queue()
+    stop = threading.Event()
+
+    def run():
+        try:
+            exchange = transport.stream(
+                surface["id"], surface["method"], surface["path"],
+                body=raw.get("body"),
+                on_chunk=lambda c: frames.put(("chunk", c)),
+                should_stop=stop.is_set,
+            )
+            _store.add(exchange)
+            frames.put(("done", exchange))
+        except Exception as error:  # noqa: BLE001 - relayed, not swallowed
+            frames.put(("error", {"error": str(error)}))
+        finally:
+            frames.put((_RELAY_SENTINEL, None))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+
+    def emit():
+        try:
+            while True:
+                event, data = frames.get()
+                if event is _RELAY_SENTINEL:
+                    return
+                yield "event: %s\ndata: %s\n\n" % (
+                    event, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        finally:
+            # The console Stop button closes this request, which ends this
+            # generator. Propagate that upstream or the gateway keeps generating
+            # tokens nobody is reading - and keeps billing for them.
+            stop.set()
+
+    return StreamingResponse(
+        emit(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            # Vite dev proxy buffers an event stream without this.
+            "X-Accel-Buffering": "no",
+            "X-Lab-Impl": "python",
+        },
+    )
+
+
+#: Defaults and bounds for the burst. Clamped rather than refused: the UI sends
+#: a number from a slider, and a 400 for an out-of-range slider is unhelpful.
+BURST_DEFAULT = 80
+BURST_MIN = 1
+BURST_MAX = 150
+
+#: Three consecutive non-200s ends the burst. A gateway whose auth store is
+#: unreachable answers 500 after roughly five seconds, so a blind hundred-request
+#: burst spends eight minutes learning nothing about the limiter.
+BURST_GIVE_UP_AFTER = 3
+
+
+@app.post("/api/governance/burst")
+async def governance_burst(request: Request):
+    """Burst GET /v1/models until the per-key limiter refuses. Free - no provider."""
+    client, raw, err = await _target_from(request)
+    if err is not None:
+        return err
+    if client.transport.secret is None:
+        return LabJSON({"error": "A key is required — the limiter is per key."},
+                       status_code=400)
+
+    requested = int(raw["count"]) if isinstance(raw.get("count"), (int, float)) \
+        and not isinstance(raw.get("count"), bool) else BURST_DEFAULT
+    count = min(max(requested, BURST_MIN), BURST_MAX)
+
+    statuses = []
+    first_rejected_at = None
+    rejected = None
+    first = None
+    abandoned = None
+    consecutive_broken = 0
+    started = time.time()
+
+    for i in range(count):
+        exchange = client.list_models(15_000)
+        if i == 0:
+            first = exchange
+        status = (exchange.get("response") or {}).get("status") or 0
+        statuses.append(status)
+
+        if exchange["verdict"]["kind"] == "ratelimit" or status == 429:
+            first_rejected_at = i + 1
+            rejected = exchange
+            break
+
+        if status == 200:
+            consecutive_broken = 0
+        else:
+            consecutive_broken += 1
+            if consecutive_broken >= BURST_GIVE_UP_AFTER:
+                abandoned = (
+                    "Stopped after %d requests: %d consecutive %s responses. "
+                    "The limiter cannot be measured while the gateway is answering %s."
+                    % (i + 1, consecutive_broken, status, exchange["verdict"]["kind"])
+                )
+                rejected = exchange
+                break
+
+    if first is not None:
+        _store.add(first)
+    if rejected is not None:
+        _store.add(rejected)
+
+    return LabJSON({
+        "attempted": len(statuses),
+        "requested": count,
+        "abandoned": abandoned,
+        "firstRejectedAt": first_rejected_at,
+        "elapsedMs": int((time.time() - started) * 1000),
+        "statuses": statuses,
+        "verdict": rejected["verdict"] if rejected is not None else None,
+        "retryAfterSeconds": (rejected["gateway"].get("retryAfterSeconds")
+                              if rejected is not None else None),
+        "rejectedExchangeId": rejected["id"] if rejected is not None else None,
+        "firstExchangeId": first["id"] if first is not None else None,
     })

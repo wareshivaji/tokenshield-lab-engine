@@ -27,6 +27,7 @@ import requests
 from .classify import classify
 from .redact import redact_body, redact_headers, scrub_text
 from .signal import parse_gateway_signal
+from .sse import SSEParser
 
 #: How the credential is presented. `none` means none was carried, which is a
 #: different thing from "the key was empty" and is recorded as such.
@@ -134,6 +135,30 @@ def _describe_transport_error(error, url):
         return "Cannot reach %s: %s" % (url, text)
     return text
 
+
+
+class _ClientStop(Exception):
+    """The console's Stop button. Not an error - a deliberate early end."""
+
+
+def _scrub_chunk(chunk, secret):
+    """Frames are model output, so a credential should never appear in one.
+
+    But "should never" is not "cannot", and a frame echoing the request would
+    put a live key into the exchange log and every export of it.
+    """
+    if not secret or secret not in chunk.get("raw", ""):
+        return chunk
+    raw = scrub_text(chunk["raw"], [secret])
+    out = dict(chunk)
+    out["raw"] = raw
+    if "parsed" in out:
+        reparsed = _try_parse_json(raw)
+        if reparsed is not None:
+            out["parsed"] = reparsed
+        else:
+            out.pop("parsed")
+    return out
 
 class Transport:
     """Sends and records. One instance per resolved target."""
@@ -281,4 +306,171 @@ class Transport:
                     "transportError": message,
                 }
             )
+            return out
+
+
+    # ── streaming ─────────────────────────────────────────────────────────
+
+    def stream(self, surface_id, method, path, body=None, mode="raw",
+               timeout_ms=None, auth=None, on_chunk=None, should_stop=None):
+        """Send one request and read the answer as a stream.
+
+        `on_chunk` is called for every frame as it arrives, which is what lets
+        the relay forward frames to the browser live rather than after the fact.
+        `should_stop` is polled between reads: the console's Stop button closes
+        its request, and that has to propagate upstream or the gateway keeps
+        generating tokens nobody is reading.
+        """
+        scheme = "none" if auth == "none" else self.scheme
+        url = _join_url(self.profile["baseUrl"], path)
+        effective_timeout = timeout_ms if timeout_ms is not None else self.timeout_ms
+
+        body_text = None
+        if body is not None and method != "GET":
+            body_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+        outgoing = {"Accept": "text/event-stream", "User-Agent": _LAB_USER_AGENT}
+        if body_text is not None:
+            outgoing["Content-Type"] = "application/json"
+        outgoing.update(_auth_header_for(scheme, self.secret))
+
+        credential_sent = scheme != "none" and bool(self.secret)
+        recorded_request = {
+            "method": method,
+            "url": url,
+            "path": _path_of(url),
+            "headers": redact_headers(outgoing),
+        }
+        if body is not None:
+            recorded_request["body"] = redact_body(body)
+        if body_text is not None:
+            recorded_request["bodyText"] = json.dumps(
+                redact_body(body), ensure_ascii=False, separators=(",", ":")
+            )
+
+        base = {
+            "id": _new_id(),
+            "profileId": self.profile["id"],
+            "profileLabel": self.profile["label"],
+            "baseUrl": self.profile["baseUrl"],
+            "keyAlias": self.key_alias if credential_sent else None,
+            "authScheme": scheme if credential_sent else "none",
+            "surface": surface_id,
+            "mode": mode,
+            "request": recorded_request,
+        }
+
+        started_at = _now_iso()
+        t0 = time.perf_counter()
+        chunks = []
+        # Captured as soon as headers arrive, so an abort or a mid-stream failure
+        # still reports the gateway's X-Request-ID - the only handle on "did that
+        # aborted stream get billed?".
+        captured_headers = {}
+        captured_gateway = {}
+        stopped = False
+
+        def elapsed_ms():
+            return round2((time.perf_counter() - t0) * 1000.0)
+
+        try:
+            res = requests.request(
+                method, url, headers=outgoing,
+                data=body_text.encode("utf-8") if body_text is not None else None,
+                timeout=effective_timeout / 1000.0, stream=True, allow_redirects=False,
+            )
+            ttfb_ms = (time.perf_counter() - t0) * 1000.0
+            headers = {k.lower(): v for k, v in res.headers.items()}
+            gateway = parse_gateway_signal(headers)
+            captured_headers = headers
+            captured_gateway = gateway
+
+            # NOT every answer to a streaming request is a stream. A rejection
+            # comes back as ordinary JSON, and so does a request the gateway
+            # decided not to stream. Reading either with an SSE parser finds no
+            # `data:` field and throws the whole body away - so switch on what
+            # actually ARRIVED, not on what was asked for.
+            is_event_stream = "text/event-stream" in (headers.get("content-type") or "")
+            if not res.ok or not is_event_stream:
+                raw_text = res.text
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                text = scrub_text(raw_text, [self.secret]) if self.secret else raw_text
+                parsed = _try_parse_json(text)
+                response = {"status": res.status_code, "statusText": res.reason or "",
+                            "headers": headers}
+                if parsed is not None:
+                    response["body"] = parsed
+                if text:
+                    response["bodyText"] = text
+                timings = {"startedAt": started_at, "ttfbMs": round2(ttfb_ms),
+                           "totalMs": round2(total_ms)}
+                if "guardrailMs" in gateway:
+                    timings["guardrailMs"] = gateway["guardrailMs"]
+                out = dict(base)
+                out.update({"response": response, "timings": timings, "gateway": gateway,
+                            "verdict": classify(res.status_code, headers, parsed)})
+                return out
+
+            parser = SSEParser()
+
+            def take(frames):
+                for chunk in frames:
+                    scrubbed = _scrub_chunk(chunk, self.secret) if self.secret else chunk
+                    chunks.append(scrubbed)
+                    if on_chunk is not None:
+                        on_chunk(scrubbed)
+
+            for raw_bytes in res.iter_content(chunk_size=None):
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    break
+                if not raw_bytes:
+                    continue
+                take(parser.push(raw_bytes, elapsed_ms()))
+            take(parser.flush(elapsed_ms()))
+
+            if stopped:
+                raise _ClientStop()
+
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            timings = {"startedAt": started_at, "ttfbMs": round2(ttfb_ms),
+                       "totalMs": round2(total_ms)}
+            if "guardrailMs" in gateway:
+                timings["guardrailMs"] = gateway["guardrailMs"]
+            out = dict(base)
+            out.update({
+                "response": {"status": res.status_code, "statusText": res.reason or "",
+                             "headers": headers, "chunks": chunks},
+                "timings": timings,
+                "gateway": gateway,
+                # `body` is undefined on the streaming path: the answer is the
+                # frames, and classifying against a body that does not exist
+                # would report `none` for an envelope nobody sent.
+                "verdict": classify(res.status_code, headers, None),
+            })
+            return out
+
+        except (_ClientStop, requests.exceptions.RequestException) as error:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            if isinstance(error, _ClientStop):
+                message = "Stopped by the client after %sms and %d frame(s)" % (
+                    round2(total_ms), len(chunks))
+            elif isinstance(error, requests.exceptions.Timeout):
+                message = "Timed out after %dms" % effective_timeout
+            else:
+                message = _describe_transport_error(error, url)
+
+            # Whatever arrived before the break is KEPT - a partial stream is the
+            # whole point of an abort test - along with the response headers, so
+            # the request id survives to answer the billing question later.
+            out = dict(base)
+            if chunks or captured_headers:
+                out["response"] = {"status": 0, "statusText": "incomplete",
+                                   "headers": captured_headers, "chunks": chunks}
+            out.update({
+                "timings": {"startedAt": started_at, "ttfbMs": 0, "totalMs": round2(total_ms)},
+                "gateway": captured_gateway,
+                "verdict": classify(0, {}, None, transport_error=message),
+                "transportError": message,
+            })
             return out

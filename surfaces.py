@@ -11,22 +11,34 @@ The classifier still recognises that envelope - it also appears on guardrail
 blocks on chat completions, which IS in scope - so the detection is kept and
 only the endpoint is gone. See FINDINGS.md F-1.
 
-`label` and `docs` are deliberately absent: no migrated endpoint serves them,
-and inventing values now would mean matching them against the TypeScript twice.
-They arrive with whichever endpoint first needs them.
+`label` and `docs` were deliberately absent until 2026-09-07. They arrived
+exactly as the comment said they would - with the first endpoint that needed
+one. `/api/stream` refuses a non-streamable surface by LABEL ("MCP servers does
+not support streaming"), and the migration gate caught the engine naming it by
+id instead. A deferred field, found by the gate at the moment it came due.
 """
 
 SURFACES = [
-    {"id": "chat.completions", "path": "/v1/chat/completions", "method": "POST",
-     "family": "openai", "needsModel": True},
-    {"id": "responses", "path": "/v1/responses", "method": "POST",
-     "family": "openai", "needsModel": True},
-    {"id": "mcp.servers", "path": "/v1/mcp/servers", "method": "GET",
-     "family": "utility", "needsModel": False},
-    {"id": "mcp.aggregate", "path": "/v1/mcp", "method": "POST",
-     "family": "utility", "needsModel": False},
-    {"id": "tokens.count", "path": "/v1/tokens/count", "method": "POST",
-     "family": "utility", "needsModel": True},
+    {"id": "chat.completions", "label": "Chat Completions",
+     "path": "/v1/chat/completions", "method": "POST",
+     "family": "openai", "needsModel": True,
+     "docs": "The call almost every customer makes. OpenAI SDK default."},
+    {"id": "responses", "label": "Responses",
+     "path": "/v1/responses", "method": "POST",
+     "family": "openai", "needsModel": True,
+     "docs": "OpenAI's newer surface. Different request and response shape from chat."},
+    {"id": "mcp.servers", "label": "MCP servers",
+     "path": "/v1/mcp/servers", "method": "GET",
+     "family": "utility", "needsModel": False,
+     "docs": "The MCP servers this key is entitled to, with each tool's effective policy."},
+    {"id": "mcp.aggregate", "label": "MCP aggregate",
+     "path": "/v1/mcp", "method": "POST",
+     "family": "utility", "needsModel": False,
+     "docs": "Streamable HTTP, JSON-RPC. What Cursor, Claude Desktop and the MCP SDKs speak."},
+    {"id": "tokens.count", "label": "Count Tokens",
+     "path": "/v1/tokens/count", "method": "POST",
+     "family": "utility", "needsModel": True,
+     "docs": "Gateway-specific counter. Request shape is undocumented — probing it is the point."},
 ]
 
 _BY_ID = {s["id"]: s for s in SURFACES}
@@ -150,3 +162,14 @@ def read_usage(body):
     if total is not None:
         summary["total"] = total
     return summary
+
+
+#: Surfaces that honour `stream: true`. `messages` and `completions` are listed
+#: because the TypeScript lists them, even though neither is in SURFACES here -
+#: keeping the set identical means a surface added later behaves the same on
+#: both sides without anyone remembering to update two places.
+STREAMABLE = frozenset(["chat.completions", "responses", "messages", "completions"])
+
+
+def is_streamable(spec):
+    return spec["id"] in STREAMABLE
