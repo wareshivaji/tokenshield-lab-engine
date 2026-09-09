@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# No credential ever belongs here. The engine reads the lab's .env.local from
+# the tokenshield-client-sdk checkout beside it and holds nothing of its own.
+.env
+.env.*
