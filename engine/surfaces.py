@@ -1,9 +1,15 @@
 """The surfaces under test.
 
-Narrowed to chat completions, responses and the MCP endpoints. The Anthropic
-surface, text completions, embeddings and moderations were removed upstream
-because the gateway is not being held to those, so testing them produced
-findings nobody was going to act on.
+Narrowed to chat completions, responses and the MCP endpoints on 2026-09-02;
+text completions, embeddings and moderations were removed because the gateway
+is not being held to those, so testing them produced findings nobody was going
+to act on.
+
+The Anthropic Messages surface came BACK on 2026-12-23. It is what Claude Code,
+Claude Desktop and the Anthropic SDK send, the gateway now smart-routes it
+(commits of 2026-12-14), and FINDINGS lists it as the biggest coverage gap. It
+answers in the Anthropic envelope except on auth failures, which still arrive in
+the OpenAI one - see `classify.py` and FINDINGS F-18.
 
 One thing was genuinely lost with `moderations`: it was the only endpoint
 returning the FLAT `{"error":"string"}` envelope that no OpenAI SDK can parse.
@@ -27,6 +33,10 @@ SURFACES = [
      "path": "/v1/responses", "method": "POST",
      "family": "openai", "needsModel": True,
      "docs": "OpenAI's newer surface. Different request and response shape from chat."},
+    {"id": "messages", "label": "Anthropic Messages",
+     "path": "/v1/messages", "method": "POST",
+     "family": "anthropic", "needsModel": True,
+     "docs": "What Claude Code, Claude Desktop and the Anthropic SDK send. Claude models only."},
     {"id": "mcp.servers", "label": "MCP servers",
      "path": "/v1/mcp/servers", "method": "GET",
      "family": "utility", "needsModel": False,
@@ -68,8 +78,9 @@ def read_output(surface_id, body):
 
     Per-surface because the payloads have nothing in common: chat nests text
     under `choices[0].message.content`, Responses offers either a convenience
-    `output_text` or the structured `output[].content[].text`, and the token
-    counter has no text at all.
+    `output_text` or the structured `output[].content[].text`, Messages has
+    `content[]` blocks with a `stop_reason` beside them, and the token counter
+    has no text at all.
     """
     if not isinstance(body, dict):
         return {}
@@ -116,6 +127,27 @@ def read_output(surface_id, body):
                 return {"text": "".join(chunks)}
         status = _str(body.get("status"))
         return {"note": "status: %s" % status} if status is not None else {}
+
+    if surface_id == "messages":
+        # Anthropic: `content[]` blocks, of which only `text` blocks are prose.
+        # A turn that only calls tools has no text block at all, and that is
+        # said rather than shown as an empty answer.
+        content = body.get("content")
+        out = {}
+        if isinstance(content, list):
+            texts = [_str(b.get("text")) for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"]
+            texts = [t for t in texts if t is not None]
+            if texts:
+                out["text"] = "".join(texts)
+            else:
+                tools = sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_use")
+                if tools:
+                    out["note"] = "%d tool_use block(s), no text." % tools
+        stop = _str(body.get("stop_reason"))
+        if stop is not None:
+            out["finishReason"] = stop
+        return out
 
     if surface_id == "tokens.count":
         for key in ("input_tokens", "token_count", "tokens", "count", "total_tokens"):
@@ -164,10 +196,11 @@ def read_usage(body):
     return summary
 
 
-#: Surfaces that honour `stream: true`. `messages` and `completions` are listed
-#: because the TypeScript lists them, even though neither is in SURFACES here -
-#: keeping the set identical means a surface added later behaves the same on
-#: both sides without anyone remembering to update two places.
+#: Surfaces that honour `stream: true`. `completions` is listed because the
+#: TypeScript lists it, even though it is not in SURFACES here - keeping the set
+#: identical means a surface added later behaves the same on both sides without
+#: anyone remembering to update two places. `messages` was listed the same way
+#: and arrived on 2026-12-23 with nothing to change here, which is the point.
 STREAMABLE = frozenset(["chat.completions", "responses", "messages", "completions"])
 
 
@@ -188,19 +221,26 @@ OPENAI_SDK_SURFACES = ("chat.completions", "responses")
 
 #: Surfaces the Anthropic SDK can be pointed at.
 #:
-#: Empty since 2026-09-02: `/v1/messages` left the tested scope, so there is
-#: nowhere for that adapter to run. The adapter itself is kept - it is the only
-#: thing that can show what `@anthropic-ai/sdk` extracts from an error, and the
-#: finding it produced (a 401 on /v1/messages answered in the OPENAI envelope,
-#: so the SDK reads no type and no code) is in the ledger. Restoring the surface
-#: is the only thing needed to run it again.
-ANTHROPIC_SDK_SURFACES = ()
+#: Was empty from 2026-09-02, when `/v1/messages` left the tested scope; the
+#: adapter was kept because it is the only thing that can show what
+#: `@anthropic-ai/sdk` extracts from an error. The surface came back on
+#: 2026-12-23 and this is the line that switched the adapter on again. Its first
+#: finding still stands: a 401 on /v1/messages is answered in the OPENAI
+#: envelope, so the SDK reads no type and no code (FINDINGS F-18).
+ANTHROPIC_SDK_SURFACES = ("messages",)
 
 
 def sdk_modes_for(surface_id):
+    """The clients that can send this surface, in the order the UI offers them.
+
+    Each vendor SDK in both languages: `openai-sdk` / `anthropic-sdk` are the
+    Node packages driven by the probe, `openai-python` / `anthropic-python` the
+    official Python packages driven in-process by `engine/pysdk.py`. A vendor's
+    SDK reaches only that vendor's surfaces, in either language.
+    """
     modes = ["raw"]
     if surface_id in OPENAI_SDK_SURFACES:
-        modes.append("openai-sdk")
+        modes.extend(["openai-sdk", "openai-python"])
     if surface_id in ANTHROPIC_SDK_SURFACES:
-        modes.append("anthropic-sdk")
+        modes.extend(["anthropic-sdk", "anthropic-python"])
     return modes

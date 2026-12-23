@@ -140,6 +140,21 @@ def run_probe(mode, surface_id, body, base_url, secret,
     return out
 
 
+def _scheme_sent(headers):
+    """How the SDK presented the credential, read off what it actually sent.
+
+    Not assumed. The OpenAI SDK sends `Authorization: Bearer`; the Anthropic
+    SDK sends `x-api-key`. Recording every SDK call as `bearer` was true only
+    while the Anthropic adapter had no surface to run on.
+    """
+    names = {str(k).lower() for k in (headers or {})}
+    if "authorization" in names:
+        return "bearer"
+    if "x-api-key" in names:
+        return "x-api-key"
+    return "none"
+
+
 def exchange_from_attempt(attempt, profile, key_alias, secret):
     """Build one Exchange from one ProbeAttempt.
 
@@ -195,7 +210,7 @@ def exchange_from_attempt(attempt, profile, key_alias, secret):
         "profileLabel": profile["label"],
         "baseUrl": profile["baseUrl"],
         "keyAlias": key_alias if credential_sent else None,
-        "authScheme": "bearer" if credential_sent else "none",
+        "authScheme": _scheme_sent(recorded_request["headers"]) if credential_sent else "none",
         "surface": attempt.get("surface") or "",
         "mode": attempt.get("mode") or "raw",
         "request": recorded_request,

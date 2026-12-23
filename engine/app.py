@@ -9,6 +9,7 @@ does not compare.
 """
 import asyncio
 import json
+import os
 import pathlib
 import queue
 import threading
@@ -35,11 +36,15 @@ from .client import Client, extract_models
 from .mock_mcp import MockMcpServer, describe_requests, handle_rpc
 from .mcp import read_mcp_servers, read_mcp_tools
 from .preflight import run_preflight
+from .classify import reclassify_stream_exchange
 from .surfaces import is_streamable, read_output, sdk_modes_for, surface_by_id
-from .probe import ProbeUnavailable, outcome_from_probe, run_probe
+from .probe import DEFAULT_PROBE, ProbeUnavailable, outcome_from_probe, run_probe
+from .pysdk import run_sdk, sdk_versions
 from .tools import (extract_responses_tool_calls, extract_tool_calls,
                     looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
+from .usage import lookup_usage
+from .wif import API_KEY_CREDENTIAL, WifTokenUnavailable, WifTokens, credential_for
 
 #: The version `/api/health` reports.
 #:
@@ -75,6 +80,10 @@ _registry = TargetRegistry(_config)
 #: only interesting for the life of the run that produced it.
 _mock_mcp = MockMcpServer()
 
+#: Workload identity tokens, built on demand and cached until a minute before
+#: they expire. In memory only, like everything else here.
+_wif_tokens = WifTokens()
+
 app = FastAPI(title="tokenshield lab engine", docs_url=None, redoc_url=None)
 
 
@@ -97,6 +106,17 @@ class LabJSON(JSONResponse):
     """
 
     media_type = "application/json; charset=utf-8"
+
+
+@app.exception_handler(WifTokenUnavailable)
+async def wif_token_unavailable(request, error):
+    """A workload identity token could not be built (contract C1).
+
+    Raised while the target is resolved, so nothing was sent and no exchange is
+    recorded. The message says what to do - "run aws sso login --profile X" -
+    and never carries a token.
+    """
+    return LabJSON({"error": "wif_token_unavailable", "message": str(error)}, status_code=400)
 
 
 @app.get("/api/health")
@@ -132,6 +152,7 @@ def config():
         "envFile": _config.env_file,
         "envFileFound": _config.env_file_found,
         "historyLimit": _config.history_limit,
+        "sdkVersions": installed_sdk_versions(),
     })
 
 
@@ -228,10 +249,19 @@ def _resolve_target(body):
     raw_alias = body.get("keyAlias")
     key_alias = raw_alias if isinstance(raw_alias, str) and raw_alias else None
     secret = None
+    credential = None
     if key_alias is not None:
         secret = _registry.secret_for(key_alias)
         if secret is None:
-            return None, 'Unknown key alias "%s"' % key_alias
+            # Not a key, so a workload identity alias or nothing. Keys are
+            # looked up FIRST: an API key never reaches any WIF code.
+            wif = _registry.wif_for(key_alias)
+            if wif is None:
+                return None, 'Unknown key alias "%s"' % key_alias
+            # Raises WifTokenUnavailable -> 400 wif_token_unavailable, before
+            # anything is sent or recorded.
+            secret = _wif_tokens.token_for(wif)
+            credential = credential_for(wif, secret)
 
     requested = body.get("scheme")
     scheme = requested if isinstance(requested, str) and requested in VALID_SCHEMES else "bearer"
@@ -241,6 +271,8 @@ def _resolve_target(body):
             "keyAlias": key_alias,
             "secret": secret,
             "scheme": scheme if secret is not None else "none",
+            # None for an API key; the transport records that as api_key.
+            "credential": credential,
         },
         None,
     )
@@ -267,6 +299,7 @@ async def exchange(request: Request):
         secret=target["secret"],
         scheme=target["scheme"],
         timeout_ms=_config.timeout_ms,
+        credential=target["credential"],
     )
     result = transport.call(surface, raw.get("body"))
     _store.add(result)
@@ -281,6 +314,7 @@ def _client_for(target):
             secret=target["secret"],
             scheme=target["scheme"],
             timeout_ms=_config.timeout_ms,
+            credential=target["credential"],
         )
     )
 
@@ -597,6 +631,7 @@ async def stream(request: Request):
     transport = Transport(
         profile=target["profile"], key_alias=target["keyAlias"],
         secret=target["secret"], scheme=target["scheme"], timeout_ms=_config.timeout_ms,
+        credential=target["credential"],
     )
 
     frames = queue.Queue()
@@ -610,6 +645,10 @@ async def stream(request: Request):
                 on_chunk=lambda c: frames.put(("chunk", c)),
                 should_stop=stop.is_set,
             )
+            # The status of a stream is spent once it opens, so a failure after
+            # that is a frame. Read the frames, or a stream that broke mid-way
+            # is stored as `ok`.
+            exchange = reclassify_stream_exchange(exchange)
             _store.add(exchange)
             frames.put(("done", exchange))
         except Exception as error:  # noqa: BLE001 - relayed, not swallowed
@@ -947,6 +986,7 @@ async def scenarios_run(request: Request):
                     secret=None if unauth else t["secret"],
                     scheme="none" if unauth else t["scheme"],
                     timeout_ms=_config.timeout_ms,
+                    credential=None if unauth else t["credential"],
                 )
                 exchange = transport.call(
                     surface, resolve_body(scenario["body"], model, embed_model))
@@ -1262,6 +1302,38 @@ def mock_mcp_reset():
 # this side, exactly once. D-7.
 
 
+#: The credential style each official Python SDK uses out of the box: openai
+#: sends `Authorization: Bearer`, Anthropic's clients send `x-api-key` (as the
+#: Anthropic JS SDK does). The keys are also the set of Python modes.
+PYTHON_SDK_SCHEME = {"openai-python": "bearer", "anthropic-python": "x-api-key"}
+
+#: The npm packages the Node probe drives, by mode.
+NODE_SDK_PACKAGES = {"openai-sdk": "openai", "anthropic-sdk": "@anthropic-ai/sdk"}
+
+
+def _node_sdk_version(package):
+    """The version installed in the client-sdk checkout the probe runs from."""
+    root = os.path.normpath(os.path.join(os.path.dirname(DEFAULT_PROBE), "..", "..", ".."))
+    path = os.path.join(root, "node_modules", *package.split("/"), "package.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            version = json.load(handle).get("version")
+    except (OSError, ValueError):
+        return None
+    return version if isinstance(version, str) else None
+
+
+def installed_sdk_versions():
+    """Every SDK SDK compare can drive, by mode, with its installed version.
+
+    None means not installed (or, for Node, not found beside this repo). Read
+    on each call: a `pip install` or `npm install` shows up without a restart.
+    """
+    out = {mode: _node_sdk_version(pkg) for mode, pkg in NODE_SDK_PACKAGES.items()}
+    out.update(sdk_versions())
+    return out
+
+
 @app.post("/api/compare")
 async def compare(request: Request):
     raw = await request.json() if await request.body() else {}
@@ -1305,11 +1377,25 @@ async def compare(request: Request):
             continue
 
         try:
-            reported = run_probe(
-                mode, surface["id"], raw.get("body"),
-                target["profile"]["baseUrl"], target["secret"],
-                max_retries=max_retries, timeout_ms=_config.timeout_ms)
+            if mode in PYTHON_SDK_SCHEME:
+                # In-process, no subprocess: the official Python packages. Each
+                # sends its credential the way that SDK does by default, as the
+                # Node SDKs do - the target's scheme picker steers raw HTTP only.
+                reported = run_sdk(
+                    mode, surface["id"], target["profile"]["baseUrl"], target["secret"],
+                    PYTHON_SDK_SCHEME[mode], raw.get("body"),
+                    timeout_ms=_config.timeout_ms, max_retries=max_retries)
+            else:
+                reported = run_probe(
+                    mode, surface["id"], raw.get("body"),
+                    target["profile"]["baseUrl"], target["secret"],
+                    max_retries=max_retries, timeout_ms=_config.timeout_ms)
+        except ValueError as refused:
+            # pysdk's caller errors: a body that is not a JSON object, mostly.
+            return LabJSON({"error": str(refused)}, status_code=400)
         except ProbeUnavailable as unavailable:
+            # Also catches pysdk.SdkUnavailable (a subclass): a Python SDK
+            # that is not installed names the package to install.
             # 503, not 500 and not a fabricated outcome. "The probe would not
             # run" is a broken lab, and reporting it as an SDK failure would
             # put our own misconfiguration into the findings ledger as a
@@ -1322,7 +1408,37 @@ async def compare(request: Request):
         outcome = outcome_from_probe(reported, target["profile"],
                                      target["keyAlias"], target["secret"])
         for attempt in outcome["attempts"]:
+            # Contract C2, stamped here because the probe knows only the secret.
+            # Absent when no credential was presented, as on the engine's own calls.
+            if attempt.get("keyAlias") is not None:
+                attempt["credential"] = dict(target["credential"] or API_KEY_CREDENTIAL)
             _store.add(attempt)
         outcomes.append(outcome)
 
     return LabJSON({"surfaceId": surface["id"], "outcomes": outcomes})
+
+
+# ── OTEL usage check ───────────────────────────────────────────────────────
+
+
+@app.post("/api/usage/lookup")
+async def usage_lookup(request: Request):
+    """Did the gateway write this exchange's OTEL usage record? (contract C4)
+
+    Read-only: SELECTs with readonly=1 against the ClickHouse named by
+    TSLAB_CLICKHOUSE_<PROFILE_ID>. Polls for up to 12 seconds, so it runs off the
+    event loop and the rest of the lab keeps answering meanwhile.
+    """
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    exchange_id = raw.get("exchangeId") if isinstance(raw.get("exchangeId"), str) else ""
+    if not exchange_id:
+        return LabJSON({"error": "exchangeId is required."}, status_code=400)
+    found = _store.get(exchange_id)
+    if found is None:
+        return LabJSON({"error": "No such exchange in this session’s history"}, status_code=404)
+    profile_id = found.get("profileId")
+    result = await asyncio.to_thread(
+        lookup_usage, found, _config.clickhouse_for(profile_id), profile_id)
+    return LabJSON(result)

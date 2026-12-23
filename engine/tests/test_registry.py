@@ -170,3 +170,50 @@ def test_an_alias_collision_suffixes_rather_than_overwriting():
 
 def test_an_unusable_name_still_yields_an_alias():
     assert alias_for("!!!", set()) == "MINTED"
+
+
+# ── workload identity ──────────────────────────────────────────────────────
+
+WIF_TOKEN = "ts-aws-v1.dG9rZW5zaGllbGQ6b3JnOnRzX2FiYw.aHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS9XYZ1"
+
+
+def test_a_pasted_token_is_a_session_wif_key_never_a_secret(registry):
+    added = registry.add_key(alias="PASTED", secret=WIF_TOKEN, kind="wif")
+    assert added["ok"] and "warning" not in added
+    assert added["value"] == {"alias": "PASTED", "kind": "wif", "masked": "ts-aws-v1.…XYZ1",
+                              "source": "session",
+                              "wif": {"provider": "token", "audience": "tokenshield:org:ts_abc",
+                                      "subject": None}}
+    # Resolved through wif_for only: it can never be sent as an API key.
+    assert registry.secret_for("PASTED") is None
+    assert registry.wif_for("PASTED")["token"] == WIF_TOKEN
+    assert WIF_TOKEN not in str(registry.key_refs())
+    assert registry.session_counts["keys"] == 1
+
+
+def test_a_wif_alias_is_never_shadowed_either(registry):
+    assert not registry.add_key(alias="FILE_KEY", secret=WIF_TOKEN, kind="wif")["ok"]
+    registry.add_key(alias="PASTED", secret=WIF_TOKEN, kind="wif")
+    assert not registry.add_key(alias="PASTED", secret=FAKE, kind="api")["ok"]
+
+
+def test_a_gateway_key_pasted_as_a_token_is_added_with_a_warning(registry):
+    added = registry.add_key(alias="ODD", secret=FAKE, kind="wif")
+    assert added["ok"] and "gateway key" in added["warning"]
+
+
+def test_a_session_wif_key_can_be_removed(registry):
+    registry.add_key(alias="PASTED", secret=WIF_TOKEN, kind="wif")
+    assert registry.remove_key("PASTED")["ok"]
+    assert registry.wif_for("PASTED") is None
+
+
+def test_profiles_say_whether_usage_lookup_is_set_up(tmp_path):
+    env = tmp_path / ".env.local"
+    env.write_text("TSLAB_PROFILE_PROD_US=Prod US|https://gw.example.com\n"
+                   "TSLAB_PROFILE_LOCAL=Local|http://localhost:4000\n"
+                   "TSLAB_CLICKHOUSE_PROD_US=https://ch.example.com:8443|db|reader|pw\n",
+                   encoding="utf-8")
+    reg = TargetRegistry(LabConfig(env_file=str(env)))
+    assert {p["id"]: p["usageLookup"] for p in reg.profiles()} == {"prod-us": True,
+                                                                   "local": False}

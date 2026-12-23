@@ -166,3 +166,39 @@ def test_a_credential_header_with_no_gateway_key_is_not_a_leak():
     assert out["credentialHeaders"] == ["authorization"]
     assert out["gatewayKeyLeaked"] is False
     assert out["leakedVia"] == []
+
+
+# ── workload identity tokens, by shape ─────────────────────────────────────
+
+from engine.redact import mask_token_shapes  # noqa: E402
+
+WIF_TOKEN = "ts-aws-v1.dG9rZW5zaGllbGQ6b3JnOnRzX2FiYw.aHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS9XYZ1"
+JWT = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ.c2lnWXYZ"
+
+
+def test_a_token_in_a_header_keeps_its_kind_and_scheme():
+    out = redact_headers({"Authorization": "Bearer " + WIF_TOKEN, "x-api-key": JWT})
+    assert out == {"Authorization": "Bearer ts-aws-v1.…XYZ1", "x-api-key": "eyJ…" + JWT[-4:]}
+
+
+def test_scrub_text_masks_tokens_it_was_never_told_about():
+    """A signed AWS proof is a live credential for fifteen minutes, whoever's."""
+    text = 'error: token %s rejected; id token %s' % (WIF_TOKEN, JWT)
+    out = scrub_text(text, [KEY])
+    assert WIF_TOKEN not in out and JWT not in out
+    assert "ts-aws-v1.…XYZ1" in out and "eyJ…" + JWT[-4:] in out
+
+
+def test_ordinary_base64_starting_eyJ_is_left_alone():
+    assert mask_token_shapes("eyJhIjoxfQ== is just JSON") == "eyJhIjoxfQ== is just JSON"
+
+
+def test_scrub_text_on_the_api_key_path_is_unchanged():
+    assert scrub_text("echo " + KEY, [KEY]) == "echo cg-ak-FAKE…ABCD"
+
+
+def test_a_workload_token_reaching_a_third_party_is_a_leak():
+    """The gateway says a token is never forwarded upstream; this checks it."""
+    summary = summarise_credential_exposure({"x-forwarded-auth": "Bearer " + WIF_TOKEN})
+    assert summary["gatewayKeyLeaked"] is True
+    assert summary["leakedVia"] == ["x-forwarded-auth"]

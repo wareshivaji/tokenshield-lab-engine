@@ -4,6 +4,11 @@ fastapi>=0.115
 uvicorn>=0.30
 requests>=2.31
 
+# SDK compare runs the official Python SDKs (engine/pysdk.py). The lower
+# bounds are the versions its tests were run on.
+openai>=2.30
+anthropic>=2.25
+
 # Tests only.
 pytest>=8.0
 httpx>=0.27

@@ -79,8 +79,19 @@ def test_no_credential_403():
 
 
 def test_ip_blocked_403():
-    v = classify(403, {}, openai_err("source ip not allowed"))
+    # The real body, from internal/ipallow/middleware.go denyResponse: flat.
+    v = classify(403, {}, {"error": "ip_not_allowed", "message": "Your IP address is not allowed"})
     assert v["kind"] == "ip-blocked"
+    assert v["envelope"] == "flat"
+    assert v["detail"] == "Your IP address is not allowed"
+
+
+def test_ip_is_matched_on_the_code_not_on_two_letters_of_prose():
+    """The old test was `"ip" in haystack`, which also matched "relationship",
+    "description" and "tip" - any 403 whose message contained them was
+    labelled an IP block."""
+    v = classify(403, {}, openai_err("Not permitted by this relationship", code="something_new"))
+    assert v["kind"] == "unknown"
 
 
 def test_tool_policy_403():

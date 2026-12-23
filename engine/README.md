@@ -6,7 +6,7 @@ answers mean, and serves the UI in the sibling `tokenshield-client-sdk` repo.
 It used to be a Node/Fastify server, replaced here one endpoint at a time under
 `docs/CONVERGENCE.md` in that repo. **That migration is complete**: as of
 2026-09-08 the Node backend is deleted and what remains of it is a single
-182-line CLI probe. All 31 endpoints are served here.
+182-line CLI probe. All 32 endpoints are served here.
 
 **Start with the client-sdk repo's README** — it covers both halves, and the UI
 is where the output is meant to be read.
@@ -31,7 +31,7 @@ inventing a verdict — see below.
 
 ## What is here
 
-31 endpoints, in five groups.
+32 endpoints, in six groups.
 
 | Group | Endpoints |
 |---|---|
@@ -41,6 +41,7 @@ inventing a verdict — see below.
 | **suites** | `/api/prompts/{cases,run}`, `/api/scenarios/{suites,run,export}`, `/api/tools/loop` |
 | **governance** | `/api/keys/mint`, `/api/governance/{burst,probe-models}`, `/api/targets/{profiles,keys}` (+ DELETE) |
 | **SDK compare** | `/api/compare` — the only one that is not pure Python |
+| **usage** | `/api/usage/lookup` — did the gateway write this exchange's OTEL usage row? Read-only |
 
 ### `/api/compare` spawns Node, and always will
 
@@ -76,6 +77,58 @@ demand.
 origin is rejected by AWS's load balancer before the gateway sees it, so a
 `declared`-mode case run against Prod measures Amazon. Against the `local`
 profile, with nothing in between, it is real coverage.
+
+## Workload identity (WIF)
+
+A `TSLAB_WIF_<ALIAS>` line signs in with a workload identity token instead of a
+`cg-ak-` key — the gateway's contract is its `docs/WORKLOAD_IDENTITY.md`. There
+is no exchange endpoint: the token goes on every call, as
+`Authorization: Bearer` or (scheme `x-api-key`) `x-api-key`, never both.
+`engine/wif.py` builds it:
+
+| Way | How the token is made |
+|---|---|
+| `aws` | signed here with hmac/hashlib from `aws configure export-credentials`: a SigV4 presigned `sts:GetCallerIdentity` that signs `x-tokenshield-server-id`, wrapped as `ts-aws-v1.…`. Pinned against AWS's published vector and botocore's output |
+| `gcp` | `gcloud auth print-identity-token --impersonate-service-account=… --audiences=… --include-email` |
+| `azure` | `az account get-access-token --resource <app id>`, wrapped as `ts-azure-v1.…`; a person's token (`scp`) is refused here, since the gateway would answer a bare 401 |
+| `token` | pasted, sent as-is — also addable in the console as a key of kind `wif` |
+
+The CLIs run with an argv list, no shell and a 30 s timeout, with only names in
+argv. A token is cached until a minute before it expires and is never logged.
+If one cannot be built the call answers 400
+`{"error":"wif_token_unavailable","message"}` with the command to run, and
+nothing is sent or recorded. Keys are resolved first, so the API-key path never
+reaches WIF code; tests pin its outgoing headers byte for byte.
+
+Every exchange carries `credential: {kind, provider?, authMethod}` when one was
+presented. `authMethod` is what the gateway should write on the usage row:
+`api_key`, `workload_identity`, or `federated` for a pasted SSO JWT. Tokens are
+masked by shape everywhere keys are: `ts-aws-v1.…wxyz`, `ts-azure-v1.…wxyz`,
+`eyJ…wxyz`.
+
+For a 200 the organization needs, in TokenShield: workload identity switched
+on, an active issuer for that cloud (AWS account ids, GCP project ids, or Azure
+tenant + app id), an active mapping from the identity to an active API key, and
+that key's owner active. The gateway names no auth method in its headers; the
+usage row's `tokenshield.auth.method = workload_identity` is the proof.
+
+## The usage check
+
+`POST /api/usage/lookup {"exchangeId"}` looks the exchange up in ClickHouse's
+`ai_gateway_otel_spans` by its `X-Request-ID` (root row, not the classifier row,
+±15 minutes), polling for up to 12 s, and checks the row against the exchange:
+status, endpoint, model, tokens, sign-in method, OTEL status (Error only on
+5xx, as the gateway writes it), cost, and whether the old `ai_gateway_usage` row
+is there. It answers `not_recorded` without a query where the gateway writes
+nothing: endpoints other than `/v1/chat/completions` and `/v1/responses`, sign-in
+refusals, and the rate limiter's 429. It reads only the columns the gateway's
+INSERT names — the repo has no CREATE TABLE for that table — and everything else
+from `SpanAttributes`.
+
+Strictly read-only: SELECT only, `readonly=1` on every request, values as query
+parameters, credentials in headers. Settings come from
+`TSLAB_CLICKHOUSE_<PROFILE_ID>` in `.env.local` only, and `/api/config` shows
+just `usageLookup: true/false`.
 
 ## The gates
 
@@ -128,3 +181,5 @@ suite. A lab that silently drops your credential runs unauthenticated, gets a
 | `TSLAB_MOCK_MCP_ORIGIN` | this engine's own origin | override to point a `declared` case at a mock in another process |
 | `TSLAB_PROBE_CMD` | `node …/packages/probe/dist/probe.js` | set to `npx tsx …/probe.ts` to drive the probe from source and skip the build |
 | `TSLAB_PROBE_JS` | — | just the script path, for a path containing spaces (no shell is involved anywhere, so `TSLAB_PROBE_CMD` is split on whitespace) |
+| `TSLAB_WIF_<ALIAS>` | — | `.env.local` only: a workload identity sign-in, see above |
+| `TSLAB_CLICKHOUSE_<PROFILE_ID>` | — | `.env.local` only: read-only ClickHouse for the usage check, see above |

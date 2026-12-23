@@ -52,6 +52,7 @@ class ExchangeStore:
 SUMMARY_FIELDS = (
     "id", "profileId", "profileLabel", "baseUrl", "keyAlias", "surface", "mode",
     "method", "path", "status", "verdictKind", "envelope", "totalMs", "startedAt",
+    "credentialKind",
 )
 
 
@@ -88,4 +89,7 @@ def summarize(exchange):
         "envelope": verdict.get("envelope"),
         "totalMs": timings.get("totalMs"),
         "startedAt": timings.get("startedAt"),
+        # `api_key`, `wif`, or None when no credential was presented, so the log
+        # table can tell a workload identity call from a key call (contract C2).
+        "credentialKind": (exchange.get("credential") or {}).get("kind"),
     }

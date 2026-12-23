@@ -225,7 +225,7 @@ SUITES = [
         "scenarios": [
             {
                 "id": "auth-401",
-                "title": "No credential → 401 in an OpenAI envelope",
+                "title": "No credential → 401 in the OpenAI error format",
                 "why": "The front door. An SDK must be able to parse this to tell the developer their key is wrong.",
                 "surface": "chat.completions",
                 "spends": False,
@@ -259,7 +259,7 @@ SUITES = [
             {
                 "id": "content-as-array",
                 "title": "content as an array of parts → 200",
-                "why": "Was LANDMINE-2 and is fixed. Kept so a regression is caught rather than rediscovered.",
+                "why": "Was a known gateway bug (LANDMINE-2) and is fixed. Kept so it is caught if it comes back.",
                 "surface": "chat.completions",
                 "spends": True,
                 "reference": "measured",
@@ -312,12 +312,20 @@ SUITES = [
                 "spends": True,
                 "reference": "openai",
             },
+            {
+                "id": "responses-smart-router",
+                "title": "The smart-router name is not routed on Responses → 404",
+                "why": "Smart routing runs on /v1/chat/completions and /v1/messages only. On /v1/responses the router name is looked up as an ordinary model and refused with 404 model_not_found, so a client moving from chat to Responses loses routing with nothing but that 404 to say so. A pass means that is still true; a failure means Responses started routing, or the org renamed its router, and this row should change.",
+                "surface": "responses",
+                "spends": False,
+                "reference": "measured",
+            },
         ],
     },
     {
         "id": "mcp",
         "title": "MCP",
-        "description": "The MCP surface, measured against the MCP specification rather than against what this gateway currently does — the implementation is still landing, so a `not-implemented` row here is the expected state and not a defect. All free. Per-tool policy and x-mcp-servers scoping need at least one configured server and are not asserted here.",
+        "description": "The MCP surface, measured against the MCP specification rather than against what this gateway currently does — the implementation is still landing, so a “not built yet” result here is expected, not a defect. All free. Per-tool policy and x-mcp-servers scoping need at least one configured server and are not checked here.",
         "scenarios": [
             {
                 "id": "mcp-tools-list-shape",
@@ -338,7 +346,7 @@ SUITES = [
             },
             {
                 "id": "mcp-servers-listing",
-                "title": "The server listing is a well-formed envelope",
+                "title": "The server listing has the expected shape",
                 "why": "A console or an agent needs to enumerate entitlement before doing anything else. An empty list is fine; a missing `servers` key is not.",
                 "surface": "mcp.servers",
                 "spends": False,
@@ -374,6 +382,37 @@ SUITES = [
                 "surface": "tokens.count",
                 "spends": False,
                 "reference": "measured",
+            },
+        ],
+    },    {
+        "id": "messages",
+        "title": "Anthropic Messages",
+        "description": "POST /v1/messages — what Claude Code, Claude Desktop and the Anthropic SDK send. This route serves Claude models only, so run it with a Claude model (Anthropic or Bedrock). The two refusals are free and need no particular model.",
+        "scenarios": [
+            {
+                "id": "messages-auth-401",
+                "title": "No credential → 401, still in the OpenAI error format",
+                "why": "An Anthropic client reads `error.type` out of `{\"type\":\"error\",\"error\":{...}}`. The sign-in check answers every /v1 route in the OpenAI error format, so on this route the Anthropic SDK raises an AuthenticationError carrying no type and no code. A match means that bug is still there.",
+                "surface": "messages",
+                "spends": False,
+                "reference": "measured",
+                "landmine": "F-18",
+            },
+            {
+                "id": "messages-unknown-model",
+                "title": "Unroutable model → 4xx in the Anthropic error format, naming it",
+                "why": "Past the auth check, the Messages handler answers in Anthropic's shape — and differently from chat: 400 invalid_request_error (\"model is not available\") where chat says 404 model_not_found, or 403 permission_error first when the key has an allowlist. A client serving both surfaces has to handle both.",
+                "surface": "messages",
+                "spends": False,
+                "reference": "measured",
+            },
+            {
+                "id": "messages-basic",
+                "title": "Messages returns text and usage",
+                "why": "The call Claude Code makes on every turn. The answer is `content[]` blocks with a `stop_reason`, and usage is input/output tokens — a different shape from chat that a client must read.",
+                "surface": "messages",
+                "spends": True,
+                "reference": "anthropic",
             },
         ],
     },

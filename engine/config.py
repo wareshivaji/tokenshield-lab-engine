@@ -26,8 +26,10 @@ point. Override with `TSLAB_ENV_FILE`.
 """
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .mask import mask_secret
+from .wif import GATEWAY_AUDIENCE, masked_for, parse_spec, public_wif
 
 #: Built-in profiles, used only when the file declares none. Same three, same
 #: order, same ids as the TypeScript `FALLBACK_PROFILES`.
@@ -112,6 +114,12 @@ class LabConfig:
 
         self.profiles = self._load_profiles(raw)
         self._secrets, self.key_refs = self._load_keys(raw)
+        # Workload identity sign-ins, by alias. Listed beside the keys so the UI
+        # picks them the same way; resolved by `wif_for`, never `secret_for`.
+        self._wif = self._load_wif(raw)
+        # Read-only ClickHouse settings per profile id, for the usage check.
+        # Never part of any payload: /api/config says only whether one exists.
+        self._clickhouse = self._load_clickhouse(raw)
 
         requested_profile = raw.get("TSLAB_DEFAULT_PROFILE")
         self.default_profile_id = (
@@ -122,10 +130,15 @@ class LabConfig:
 
         requested_key = raw.get("TSLAB_DEFAULT_KEY")
         api_aliases = [k for k in self.key_refs if k["kind"] == "api"]
+        # An api key first, as before; a WIF alias only when there is no key at
+        # all, so a WIF-only lab still has a default.
+        wif_aliases = [k for k in self.key_refs if k["kind"] == "wif"]
+        fallback = api_aliases or wif_aliases
         self.default_key_alias = (
             requested_key
-            if requested_key is not None and requested_key in self._secrets
-            else (api_aliases[0]["alias"] if api_aliases else None)
+            if requested_key is not None
+            and (requested_key in self._secrets or requested_key in self._wif)
+            else (fallback[0]["alias"] if fallback else None)
         )
 
         self.history_limit = _int_or(raw.get("TSLAB_HISTORY_LIMIT"), 200)
@@ -210,7 +223,8 @@ class LabConfig:
                     'Duplicate credential alias "%s" — the last one wins.' % alias
                 )
             secrets[alias] = {"alias": alias, "kind": kind, "secret": secret}
-        if not secrets and self.env_file_found:
+        if not secrets and self.env_file_found \
+                and not any(n.startswith("TSLAB_WIF_") for n in raw):
             self.warnings.append(
                 "No TSLAB_KEY_* entries found — the auth and catalogue checks will be skipped."
             )
@@ -219,6 +233,68 @@ class LabConfig:
             for k in secrets.values()
         ]
         return secrets, refs
+
+    def _load_wif(self, raw):
+        specs = {}
+        for name, value in raw.items():
+            if not name.startswith("TSLAB_WIF_"):
+                continue
+            alias = name[len("TSLAB_WIF_"):]
+            if not alias or not value.strip():
+                continue
+            if alias in self._secrets:
+                self.warnings.append(
+                    '%s uses alias "%s", which a key already has. Ignored — aliases are '
+                    "never shadowed." % (name, alias)
+                )
+                continue
+            spec, error = parse_spec(alias, value)
+            if error is not None:
+                # The value is NOT echoed: a `token|...` line carries a live token.
+                self.warnings.append("%s is malformed — %s. Ignored." % (name, error))
+                continue
+            if spec["provider"] != "token" and not GATEWAY_AUDIENCE.match(spec["audience"]):
+                self.warnings.append(
+                    '%s: the audience does not look like "tokenshield:org:ts_…", so the gateway '
+                    "will refuse it. Copy it from TokenShield > Workload Identity." % name
+                )
+            specs[alias] = spec
+            self.key_refs.append({
+                "alias": alias, "kind": "wif", "masked": masked_for(spec, mask_secret),
+                "wif": public_wif(spec),
+            })
+        return specs
+
+    def _load_clickhouse(self, raw):
+        settings = {}
+        profile_ids = {p["id"] for p in self.profiles}
+        for name, value in raw.items():
+            if not name.startswith("TSLAB_CLICKHOUSE_"):
+                continue
+            profile_id = _id_from_var(name, "TSLAB_CLICKHOUSE_")
+            # Split at most three times: the password is last and may hold a |.
+            parts = value.split("|", 3)
+            url = parts[0].strip() if parts else ""
+            split = urlsplit(url)
+            if len(parts) < 4 or split.scheme not in ("http", "https") or not split.netloc \
+                    or not parts[1].strip() or not parts[2].strip():
+                # Never echo the value: it ends in a password.
+                self.warnings.append(
+                    '%s is malformed — expected "<https url with port>|<database>|<user>|'
+                    '<password>". Ignored.' % name
+                )
+                continue
+            if profile_id not in profile_ids:
+                self.warnings.append(
+                    '%s names no gateway in .env.local ("%s"). It is used only if a gateway '
+                    "with that id is added." % (name, profile_id)
+                )
+            settings[profile_id] = {
+                "url": url.rstrip("/"), "database": parts[1].strip(),
+                "user": parts[2].strip(), "password": parts[3],
+                "variable": name,
+            }
+        return settings
 
     # -- accessors ---------------------------------------------------------
 
@@ -238,6 +314,20 @@ class LabConfig:
                 return value
         return None
 
+    def wif_for(self, alias):
+        """The workload identity spec for an alias, or None. Holds what is
+        needed to BUILD a token, so like `secret_for` it never leaves the
+        engine; /api/config shows only the public `wif` block."""
+        return self._wif.get(alias)
+
+    def clickhouse_for(self, profile_id):
+        """Read-only ClickHouse settings for a profile, or None. Holds a
+        password: nothing outside engine/usage.py may read it."""
+        return self._clickhouse.get(profile_id)
+
+    def has_usage_lookup(self, profile_id):
+        return profile_id in self._clickhouse
+
     def profile(self, profile_id):
         return next((p for p in self.profiles if p["id"] == profile_id), None)
 
@@ -251,7 +341,8 @@ class LabConfig:
         until then the engine has no in-memory registry to report.
         """
         return {
-            "profiles": [dict(p, source="file") for p in self.profiles],
+            "profiles": [dict(p, source="file", usageLookup=self.has_usage_lookup(p["id"]))
+                         for p in self.profiles],
             "keys": [dict(k, source="file") for k in self.key_refs],
             "defaults": {
                 "profileId": self.default_profile_id,

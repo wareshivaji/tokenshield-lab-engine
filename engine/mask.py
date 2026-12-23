@@ -19,12 +19,24 @@ ELLIPSIS = "…"
 #: string masked as prefix+suffix would reveal most of itself.
 FULL_MASK_MAX = 12
 
+#: Workload identity tokens, by the prefix that names their kind. The prefix
+#: says which cloud signed in, not who, so it is kept whole - the first-ten
+#: rule would cut `ts-azure-v1.` mid-word and keep part of the audience.
+WORKLOAD_TOKEN_PREFIXES = ("ts-aws-v1.", "ts-azure-v1.")
+
+
+def _looks_like_jwt(s):
+    """`eyJ` (base64url of `{"`) and three dot-separated segments."""
+    return s.startswith("eyJ") and s.count(".") == 2
+
 
 def mask_secret(raw):
     """Mask a credential for display: first 10, ellipsis, last 4.
 
     Mirrors `maskSecret` exactly, including the empty-string returns and the
-    all-asterisks branch for short values.
+    all-asterisks branch for short values. A workload identity token keeps its
+    kind prefix instead, and a JWT keeps only `eyJ`: their first ten characters
+    are an audience or a JWT header, which say nothing useful.
     """
     if raw is None:
         return ""
@@ -33,4 +45,9 @@ def mask_secret(raw):
         return ""
     if len(s) <= FULL_MASK_MAX:
         return "*" * len(s)
+    for prefix in WORKLOAD_TOKEN_PREFIXES:
+        if s.startswith(prefix):
+            return prefix + ELLIPSIS + s[-4:]
+    if _looks_like_jwt(s):
+        return "eyJ" + ELLIPSIS + s[-4:]
     return s[:10] + ELLIPSIS + s[-4:]

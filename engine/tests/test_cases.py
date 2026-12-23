@@ -12,8 +12,8 @@ def test_nothing_is_empty():
     # An empty list would make the gate pass while serving nothing, the same
     # trap an empty case file is for `lab diff`.
     assert len(PROMPT_CASES) == 11
-    assert len(SUITES) == 4
-    assert sum(len(s["scenarios"]) for s in SUITES) == 16
+    assert len(SUITES) == 5
+    assert sum(len(s["scenarios"]) for s in SUITES) == 20
     assert PROMPT_SURFACES == ["chat.completions", "responses"]
 
 

@@ -126,3 +126,15 @@ def test_a_transport_error_row_has_a_null_status_not_a_missing_one():
     )
     assert row["status"] is None
     assert row["verdictKind"] == "transport-error"
+
+
+def test_the_row_says_how_the_call_signed_in():
+    """`credentialKind` lets the log table tell a WIF call from a key call."""
+    from engine.store import summarize
+
+    base = {"id": "e1", "request": {}, "verdict": {}, "timings": {}}
+    assert summarize(dict(base, credential={"kind": "wif", "provider": "aws"}))[
+        "credentialKind"] == "wif"
+    assert summarize(dict(base, credential={"kind": "api_key"}))["credentialKind"] == "api_key"
+    # No credential presented: no claim of one.
+    assert summarize(base)["credentialKind"] is None

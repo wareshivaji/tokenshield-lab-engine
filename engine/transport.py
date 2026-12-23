@@ -28,6 +28,7 @@ from .classify import classify
 from .redact import redact_body, redact_headers, scrub_text
 from .signal import parse_gateway_signal
 from .sse import SSEParser
+from .wif import API_KEY_CREDENTIAL
 
 #: How the credential is presented. `none` means none was carried, which is a
 #: different thing from "the key was empty" and is recorded as such.
@@ -40,6 +41,23 @@ VALID_SCHEMES = ("bearer", "x-api-key", "x-management-key", "x-admin-key", "none
 EXCHANGE_MODES = ("raw", "openai-sdk", "anthropic-sdk")
 
 _LAB_USER_AGENT = "tokenshield-lab/0.1.0"
+
+#: What every Claude client sends on /v1/messages. A raw call that leaves it out
+#: is not what a customer sends, so the transport adds it - but only on that
+#: surface, and only when the caller did not choose a version of its own.
+ANTHROPIC_VERSION = "2023-06-01"
+
+
+def _surface_headers(surface_id, headers):
+    """The caller's extra headers, plus `anthropic-version` on `messages`.
+
+    Every other surface gets exactly what the caller passed, which by default
+    is nothing: the chat and responses requests are pinned byte for byte.
+    """
+    out = dict(headers or {})
+    if surface_id == "messages" and not any(k.lower() == "anthropic-version" for k in out):
+        out["anthropic-version"] = ANTHROPIC_VERSION
+    return out
 
 
 def _now_iso():
@@ -163,14 +181,33 @@ def _scrub_chunk(chunk, secret):
 class Transport:
     """Sends and records. One instance per resolved target."""
 
-    def __init__(self, profile, key_alias=None, secret=None, scheme="bearer", timeout_ms=60000):
+    def __init__(self, profile, key_alias=None, secret=None, scheme="bearer", timeout_ms=60000,
+                 credential=None):
         self.profile = profile
         self.key_alias = key_alias
         self.secret = secret
         self.scheme = scheme if scheme in VALID_SCHEMES else "bearer"
         self.timeout_ms = timeout_ms
+        #: What `secret` is (contract C2). None means an API key. For a workload
+        #: identity alias, `secret` is the token the engine built and this says
+        #: which cloud built it. Recorded only; it changes nothing on the wire.
+        self.credential = credential
 
-    def call(self, surface, body=None, mode="raw"):
+    def _stamp_credential(self, base, credential_sent, per_call_secret=None):
+        """Add the exchange's `credential` block - only when one was presented,
+        so an unauthenticated probe does not claim one.
+
+        A per-call secret is always a key (minting presents the management key),
+        whatever the transport's own credential is.
+        """
+        if not credential_sent:
+            return base
+        base["credential"] = (dict(API_KEY_CREDENTIAL)
+                              if per_call_secret is not None or self.credential is None
+                              else dict(self.credential))
+        return base
+
+    def call(self, surface, body=None, mode="raw", headers=None):
         """Send one request to a surface SPEC and return the Exchange.
 
         A thin wrapper over `send`, which is the primitive. The two exist
@@ -179,12 +216,16 @@ class Transport:
         `mcp.tools`, `mcp.servers.test`, `mcp.tools.call`.
         """
         return self.send(
-            surface["id"], surface["method"], surface["path"], body=body, mode=mode
+            surface["id"], surface["method"], surface["path"], body=body, mode=mode,
+            headers=headers,
         )
 
     def send(self, surface_id, method, path, body=None, accept="application/json",
-             mode="raw", timeout_ms=None, auth=None, secret=None):
+             mode="raw", timeout_ms=None, auth=None, secret=None, headers=None):
         """Send one request and return the Exchange.
+
+        `headers` are extra request headers - not credentials, which come from
+        the scheme - recorded like the rest.
 
         `auth="none"` sends no credential regardless of how this transport was
         configured. The unauthenticated probes - /health, HEAD /, metrics - run
@@ -207,6 +248,7 @@ class Transport:
         outgoing = {"Accept": accept, "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
+        outgoing.update(_surface_headers(surface_id, headers))
         outgoing.update(_auth_header_for(scheme, effective_secret))
 
         # A credential was only actually presented if a scheme carried it. The
@@ -240,6 +282,7 @@ class Transport:
             "request": recorded_request,
         }
 
+        self._stamp_credential(base, credential_sent, secret)
         return self._perform(base, url, method, outgoing, body_text,
                              timeout_ms if timeout_ms is not None else self.timeout_ms)
 
@@ -317,7 +360,7 @@ class Transport:
     # ── streaming ─────────────────────────────────────────────────────────
 
     def stream(self, surface_id, method, path, body=None, mode="raw",
-               timeout_ms=None, auth=None, on_chunk=None, should_stop=None):
+               timeout_ms=None, auth=None, on_chunk=None, should_stop=None, headers=None):
         """Send one request and read the answer as a stream.
 
         `on_chunk` is called for every frame as it arrives, which is what lets
@@ -338,6 +381,7 @@ class Transport:
         outgoing = {"Accept": "text/event-stream", "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
+        outgoing.update(_surface_headers(surface_id, headers))
         outgoing.update(_auth_header_for(scheme, effective_secret))
 
         credential_sent = scheme != "none" and bool(effective_secret)
@@ -365,6 +409,8 @@ class Transport:
             "mode": mode,
             "request": recorded_request,
         }
+
+        self._stamp_credential(base, credential_sent)
 
         started_at = _now_iso()
         t0 = time.perf_counter()

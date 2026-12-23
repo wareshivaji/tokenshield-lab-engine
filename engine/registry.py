@@ -19,6 +19,7 @@ import re
 from urllib.parse import urlsplit
 
 from .mask import mask_secret
+from .wif import looks_like_workload_token, masked_for, parse_spec, public_wif, JWT_SHAPE
 
 ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 MAX_ALIAS = 64
@@ -27,6 +28,9 @@ MAX_LABEL = 60
 #: than a credential.
 MIN_SECRET = 12
 KEY_KINDS = ("api", "management", "admin")
+#: A pasted workload identity token (or SSO JWT). Held apart from the keys:
+#: it resolves through `wif_for`, so it can never be sent as an API key.
+WIF_KIND = "wif"
 
 
 def _slug(text):
@@ -50,13 +54,18 @@ class TargetRegistry:
         self._config = config
         self._session_profiles = {}
         self._session_keys = {}
+        self._session_wif = {}
 
     # ── reads ─────────────────────────────────────────────────────────────
 
     def profiles(self):
+        # `usageLookup` says only whether a read-only ClickHouse is configured
+        # for that gateway, never where it is or how to sign in to it.
+        lookup = self._config.has_usage_lookup
         return (
-            [dict(p, source="file") for p in self._config.profiles]
-            + [dict(p, source="session") for p in self._session_profiles.values()]
+            [dict(p, source="file", usageLookup=lookup(p["id"])) for p in self._config.profiles]
+            + [dict(p, source="session", usageLookup=lookup(p["id"]))
+               for p in self._session_profiles.values()]
         )
 
     def key_refs(self):
@@ -66,6 +75,11 @@ class TargetRegistry:
                 {"alias": k["alias"], "kind": k["kind"],
                  "masked": mask_secret(k["secret"]), "source": "session"}
                 for k in self._session_keys.values()
+            ]
+            + [
+                {"alias": w["alias"], "kind": WIF_KIND, "masked": masked_for(w, mask_secret),
+                 "source": "session", "wif": public_wif(w)}
+                for w in self._session_wif.values()
             ]
         )
 
@@ -79,6 +93,11 @@ class TargetRegistry:
         session = self._session_keys.get(alias)
         return session["secret"] if session is not None else None
 
+    def wif_for(self, alias):
+        """The workload identity spec for an alias, file first, or None."""
+        found = self._config.wif_for(alias)
+        return found if found is not None else self._session_wif.get(alias)
+
     def key_ref(self, alias):
         return next((k for k in self.key_refs() if k["alias"] == alias), None)
 
@@ -86,13 +105,14 @@ class TargetRegistry:
         """Which side an alias lives on, or None if it does not exist."""
         if self._config.key_ref(alias) is not None:
             return "file"
-        if alias in self._session_keys:
+        if alias in self._session_keys or alias in self._session_wif:
             return "session"
         return None
 
     @property
     def session_counts(self):
-        return {"profiles": len(self._session_profiles), "keys": len(self._session_keys)}
+        return {"profiles": len(self._session_profiles),
+                "keys": len(self._session_keys) + len(self._session_wif)}
 
     # ── writes ────────────────────────────────────────────────────────────
 
@@ -160,6 +180,9 @@ class TargetRegistry:
                 % (alias, ".env.local" if existing == "file" else "this session")
             )
 
+        if requested_kind == WIF_KIND:
+            return self._add_wif(alias, secret)
+
         resolved_kind = requested_kind if requested_kind in KEY_KINDS else "api"
         self._session_keys[alias] = {"alias": alias, "kind": resolved_kind, "secret": secret}
 
@@ -174,6 +197,25 @@ class TargetRegistry:
                                % expected}
         return {"ok": True, "value": value}
 
+    def _add_wif(self, alias, token):
+        """A pasted token, sent exactly as pasted. Validated by shape only:
+        a malformed or expired token is a legitimate thing to send the gateway."""
+        spec, error = parse_spec(alias, "token|" + token)
+        if error is not None:
+            return _fail("Paste the raw token.")
+        self._session_wif[alias] = spec
+        value = {"alias": alias, "kind": WIF_KIND, "masked": masked_for(spec, mask_secret),
+                 "source": "session", "wif": public_wif(spec)}
+        if token.startswith(("cg-ak-", "cg-mk-")):
+            return {"ok": True, "value": value,
+                    "warning": "Added, but this is a gateway key, not a token — add it as an "
+                               "api key instead."}
+        if not looks_like_workload_token(token) and not JWT_SHAPE.match(token):
+            return {"ok": True, "value": value,
+                    "warning": "Added, but this looks like neither a workload identity token "
+                               "nor a JWT. It will be sent as-is."}
+        return {"ok": True, "value": value}
+
     def remove_profile(self, profile_id):
         if self._config.profile(profile_id) is not None:
             return _fail("That gateway comes from .env.local — remove it there and restart.")
@@ -185,6 +227,9 @@ class TargetRegistry:
     def remove_key(self, alias):
         if self._config.key_ref(alias) is not None:
             return _fail("That key comes from .env.local — remove it there and restart.")
+        if alias in self._session_wif:
+            del self._session_wif[alias]
+            return {"ok": True, "value": None}
         if alias not in self._session_keys:
             return _fail('No session key named "%s".' % alias)
         del self._session_keys[alias]

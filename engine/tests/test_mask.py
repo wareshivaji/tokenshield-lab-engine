@@ -55,3 +55,28 @@ def test_the_separator_is_u2026_not_three_dots():
 def test_no_masked_value_contains_the_middle_of_the_secret():
     middle = KEY[10:-4]
     assert middle not in mask_secret(KEY)
+
+
+# ── workload identity tokens and JWTs ──────────────────────────────────────
+#
+# Same cases as redact.test.mjs, so the two maskers stay byte-identical.
+
+AWS_TOKEN = "ts-aws-v1.dG9rZW5zaGllbGQ6b3JnOnRzX2FiYw.aHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS9XYZ1"
+AZURE_TOKEN = "ts-azure-v1.dG9rZW5zaGllbGQ6b3Jn.eyJhbGciOiJSUzI1NiJ9.eyJvaWQiOiJvIn0.c2lnQ9z"
+JWT = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ.c2lnWXYZ"
+
+
+def test_a_workload_token_keeps_its_kind_and_nothing_else():
+    assert mask_secret(AWS_TOKEN) == "ts-aws-v1.…XYZ1"
+    # The first-ten rule would have cut this mid-word: `ts-azure-v`.
+    assert mask_secret(AZURE_TOKEN) == "ts-azure-v1.…nQ9z"
+
+
+def test_a_jwt_keeps_only_its_shape():
+    assert mask_secret(JWT) == "eyJ…" + JWT[-4:]
+
+
+def test_a_gateway_key_is_masked_exactly_as_before():
+    """The API-key path must not change by one byte."""
+    assert mask_secret(KEY) == "cg-ak-FAKE…ABCD"
+    assert mask_secret("Bearer-ish.not.a.jwt.value") == "Bearer-ish…alue"

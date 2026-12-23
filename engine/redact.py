@@ -130,13 +130,33 @@ def scrub_text(text, secrets):
     The backstop for everything the structured maskers cannot see: an error
     message that echoes the request, a provider reply quoting a header, a curl
     line. Longest first, so a secret containing another does not leave a tail.
+
+    Then any workload identity token or JWT by SHAPE, known or not: a signed
+    AWS proof is a live credential for fifteen minutes, and a token the lab did
+    not send is still somebody's.
     """
     if not text:
         return text
     out = text
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         out = out.replace(secret, mask_secret(secret))
-    return out
+    return mask_token_shapes(out)
+
+
+#: A workload identity token or a JWT, anywhere in free text. The JWT branch
+#: wants `eyJ` on the first TWO segments (a JSON header and a JSON payload), so
+#: ordinary base64 that happens to start `eyJ` is left alone.
+_TOKEN_SHAPE = re.compile(
+    r"ts-(?:aws|azure)-v1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
+    r"|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+)
+
+
+def mask_token_shapes(text):
+    """Mask every workload identity token and JWT in a string, by shape."""
+    if not text:
+        return text
+    return _TOKEN_SHAPE.sub(lambda m: mask_secret(m.group(0)), text)
 
 
 #: A gateway credential by SHAPE, anywhere in a header value.
@@ -144,8 +164,9 @@ def scrub_text(text, secrets):
 #: Deliberately unanchored and deliberately not compared against a known
 #: secret: any `cg-ak-`/`cg-mk-` value reaching a third party is wrong
 #: regardless of WHICH key it is, and matching on shape catches a key this lab
-#: has never seen.
-_GATEWAY_KEY_SHAPE = re.compile(r"cg-(ak|mk)-")
+#: has never seen. A workload identity token counts too: the gateway promises
+#: it is "never forwarded upstream", and this is where that is checked.
+_GATEWAY_KEY_SHAPE = re.compile(r"cg-(ak|mk)-|ts-(aws|azure)-v1\.")
 
 
 def summarise_credential_exposure(headers):

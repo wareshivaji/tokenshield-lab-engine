@@ -118,3 +118,148 @@ def test_a_transport_error_still_produces_a_complete_record():
     ex = t.call(SURFACE, {"model": "m"})
     for field in ("id", "profileId", "surface", "mode", "request", "timings", "gateway", "verdict"):
         assert field in ex, field
+
+
+# ── the API-key path on the wire, pinned ───────────────────────────────────
+#
+# Workload identity was added beside the API-key path. These pin what a
+# `cg-ak-` key sends, header by header and in order, so that addition cannot
+# have changed one byte of it.
+
+WIF_TOKEN = "ts-aws-v1.dG9rZW5zaGllbGQ6b3JnOnRzX2FiYw.aHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS9XYZ1"
+WIF_CREDENTIAL = {"kind": "wif", "provider": "aws", "authMethod": "workload_identity"}
+
+
+class _Reply:
+    status_code = 200
+    reason = "OK"
+    headers = {"Content-Type": "application/json", "X-Request-ID": "req-1"}
+    text = '{"ok":true}'
+    ok = True
+
+
+def _capture(monkeypatch):
+    sent = []
+
+    def fake(method, url, headers=None, data=None, **_kw):
+        sent.append({"method": method, "url": url, "headers": list(headers.items()),
+                     "data": data})
+        return _Reply()
+    monkeypatch.setattr("engine.transport.requests.request", fake)
+    return sent
+
+
+def test_an_api_key_on_bearer_sends_exactly_these_headers(monkeypatch):
+    sent = _capture(monkeypatch)
+    ex = Transport(PROFILE, "PRIMARY", KEY, "bearer").call(SURFACE, {"model": "m"})
+    assert sent[0]["headers"] == [
+        ("Accept", "application/json"),
+        ("User-Agent", "tokenshield-lab/0.1.0"),
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer " + KEY),
+    ]
+    assert sent[0]["data"] == b'{"model":"m"}'
+    assert ex["credential"] == {"kind": "api_key", "authMethod": "api_key"}
+
+
+def test_an_api_key_on_x_api_key_sends_exactly_these_headers(monkeypatch):
+    sent = _capture(monkeypatch)
+    Transport(PROFILE, "PRIMARY", KEY, "x-api-key").call(SURFACE, {"model": "m"})
+    assert sent[0]["headers"] == [
+        ("Accept", "application/json"),
+        ("User-Agent", "tokenshield-lab/0.1.0"),
+        ("Content-Type", "application/json"),
+        ("x-api-key", KEY),
+    ]
+
+
+def test_the_streaming_path_sends_the_same_credential_header(monkeypatch):
+    sent = _capture(monkeypatch)
+    Transport(PROFILE, "PRIMARY", KEY, "bearer").stream(
+        "chat.completions", "POST", "/v1/chat/completions", body={"model": "m"})
+    assert sent[0]["headers"] == [
+        ("Accept", "text/event-stream"),
+        ("User-Agent", "tokenshield-lab/0.1.0"),
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer " + KEY),
+    ]
+
+
+def test_a_wif_token_goes_out_whole_and_is_recorded_masked(monkeypatch):
+    sent = _capture(monkeypatch)
+    ex = Transport(PROFILE, "BOT", WIF_TOKEN, "bearer", credential=WIF_CREDENTIAL).call(
+        SURFACE, {"model": "m"})
+    assert dict(sent[0]["headers"])["Authorization"] == "Bearer " + WIF_TOKEN
+    assert ex["credential"] == WIF_CREDENTIAL
+    assert ex["request"]["headers"]["Authorization"] == "Bearer ts-aws-v1.…XYZ1"
+    assert WIF_TOKEN not in json.dumps(ex, ensure_ascii=False)
+
+
+def test_no_credential_presented_means_no_credential_recorded(monkeypatch):
+    _capture(monkeypatch)
+    ex = Transport(PROFILE, "BOT", WIF_TOKEN, "bearer", credential=WIF_CREDENTIAL).send(
+        "health", "GET", "/health", auth="none")
+    assert "credential" not in ex
+
+
+def test_a_per_call_key_is_recorded_as_a_key_even_on_a_wif_transport(monkeypatch):
+    """Minting presents the management key while the target carries its own."""
+    _capture(monkeypatch)
+    ex = Transport(PROFILE, "BOT", WIF_TOKEN, "bearer", credential=WIF_CREDENTIAL).send(
+        "keys.create", "POST", "/api/v1/management/api-keys", body={"name": "x"},
+        secret="cg-mk-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEWXYZ")
+    assert ex["credential"] == {"kind": "api_key", "authMethod": "api_key"}
+
+
+# ── anthropic-version on /v1/messages, and only there ─────────────────────
+
+MESSAGES = {"id": "messages", "path": "/v1/messages", "method": "POST",
+            "family": "anthropic", "needsModel": True}
+RESPONSES = {"id": "responses", "path": "/v1/responses", "method": "POST",
+             "family": "openai", "needsModel": True}
+
+
+def test_messages_gets_the_anthropic_version_every_claude_client_sends(monkeypatch):
+    sent = _capture(monkeypatch)
+    ex = Transport(PROFILE, "PRIMARY", KEY, "x-api-key").call(MESSAGES, {"model": "m"})
+    assert sent[0]["headers"] == [
+        ("Accept", "application/json"),
+        ("User-Agent", "tokenshield-lab/0.1.0"),
+        ("Content-Type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+        ("x-api-key", KEY),
+    ]
+    assert ex["request"]["headers"]["anthropic-version"] == "2023-06-01"
+
+
+def test_a_streamed_messages_call_gets_it_too(monkeypatch):
+    sent = _capture(monkeypatch)
+    Transport(PROFILE, "PRIMARY", KEY, "x-api-key").stream(
+        "messages", "POST", "/v1/messages", body={"model": "m", "stream": True})
+    assert dict(sent[0]["headers"])["anthropic-version"] == "2023-06-01"
+
+
+def test_a_callers_own_anthropic_version_is_kept_and_not_doubled(monkeypatch):
+    sent = _capture(monkeypatch)
+    Transport(PROFILE, "PRIMARY", KEY, "x-api-key").call(
+        MESSAGES, {"model": "m"}, headers={"Anthropic-Version": "2099-01-01"})
+    versions = [(k, v) for k, v in sent[0]["headers"] if k.lower() == "anthropic-version"]
+    assert versions == [("Anthropic-Version", "2099-01-01")]
+
+
+def test_chat_and_responses_never_get_it(monkeypatch):
+    sent = _capture(monkeypatch)
+    t = Transport(PROFILE, "PRIMARY", KEY, "bearer")
+    t.call(SURFACE, {"model": "m"})
+    t.call(RESPONSES, {"model": "m", "input": "hi"})
+    t.stream("chat.completions", "POST", "/v1/chat/completions", body={"model": "m"})
+    t.stream("responses", "POST", "/v1/responses", body={"model": "m"})
+    for request in sent:
+        assert not any(k.lower() == "anthropic-version" for k, _ in request["headers"])
+    # And the responses request is exactly the chat one's header set.
+    assert sent[1]["headers"] == [
+        ("Accept", "application/json"),
+        ("User-Agent", "tokenshield-lab/0.1.0"),
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer " + KEY),
+    ]

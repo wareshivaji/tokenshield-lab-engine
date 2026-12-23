@@ -5,14 +5,15 @@ client-sdk repo, then committed as source. The bodies are `(ctx) => ({...})`
 closures there, so they cannot cross into Python as code; they were invoked with
 SENTINEL context values and dumped.
 
-Verified safe before generating: `ctx.model` appears five times across all
-bodies, `ctx.embedModel` never, and NEITHER is ever interpolated inside a longer
-string - so substituting the whole value cannot corrupt anything. If a future
+Verified safe before generating, and re-checked on 2026-12-23 when the
+Messages suite was added: `ctx.model` is used only as a whole value, never
+interpolated inside a longer string, and `ctx.embedModel` not at all - so
+substituting the whole value cannot corrupt anything. If a future
 scenario embeds the model inside a template string, this approach breaks and
 `resolve_body` must become smarter; the test for that is in test_scenarios.py.
 
 Generated rather than hand-transcribed for the same reason as `cases.py`:
-retyping 16 bodies would differ from the original in small ways the migration
+retyping 20 bodies would differ from the original in small ways the migration
 gate would surface one at a time.
 
 `cases.py` holds the METADATA these ids refer to - title, why, surface, spends.
@@ -310,6 +311,23 @@ SCENARIO_BODIES = {
         "reference": "openai",
         "suiteId": "surfaces",
     },
+    "responses-smart-router": {
+        "id": "responses-smart-router",
+        "surface": "responses",
+        "spends": False,
+        "expect": {
+            "status": 404,
+            "verdict": "not-found",
+            "contains": "smart-router",
+        },
+        "body": {
+            "model": "smart-router",
+            "input": "Reply with exactly: pong",
+            "max_output_tokens": 16,
+        },
+        "reference": "measured",
+        "suiteId": "surfaces",
+    },
     "mcp-tools-list-shape": {
         "id": "mcp-tools-list-shape",
         "surface": "mcp.aggregate",
@@ -420,6 +438,84 @@ SCENARIO_BODIES = {
         },
         "suiteId": "governance",
     },
+    "messages-auth-401": {
+        "id": "messages-auth-401",
+        "surface": "messages",
+        "spends": False,
+        "expect": {
+            "status": 401,
+            "verdict": "auth",
+            "envelope": "openai",
+        },
+        "body": {
+            "model": "__MODEL__",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Reply with exactly: pong",
+                },
+            ],
+        },
+        "unauthenticated": True,
+        "landmine": "F-18",
+        "suiteId": "messages",
+    },
+    "messages-unknown-model": {
+        "id": "messages-unknown-model",
+        "surface": "messages",
+        "spends": False,
+        "expect": {
+            "status": [
+                400,
+                403,
+            ],
+            "envelope": "anthropic",
+            "contains": "no-such-model",
+        },
+        "body": {
+            "model": "no-such-model-in-any-catalogue",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Reply with exactly: pong",
+                },
+            ],
+        },
+        "reference": "measured",
+        "suiteId": "messages",
+    },
+    "messages-basic": {
+        "id": "messages-basic",
+        "surface": "messages",
+        "spends": True,
+        "expect": {
+            "status": 200,
+            "verdict": "ok",
+            "headers": [
+                "x-request-id",
+            ],
+            "bodyPath": {
+                "content.0.text": True,
+                "stop_reason": True,
+                "usage.input_tokens": True,
+                "usage.output_tokens": True,
+            },
+        },
+        "body": {
+            "model": "__MODEL__",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Reply with exactly: pong",
+                },
+            ],
+        },
+        "reference": "anthropic",
+        "suiteId": "messages",
+    },
 }
 
 #: Suite id -> scenario ids, in the order the suite declares them. Order is part
@@ -439,6 +535,7 @@ SUITE_ORDER = {
         "responses-basic",
         "responses-shorthand-continuation",
         "responses-explicit-continuation",
+        "responses-smart-router",
     ],
     "mcp": [
         "mcp-tools-list-shape",
@@ -449,6 +546,11 @@ SUITE_ORDER = {
     "governance": [
         "model-denied",
         "gate-applies-off-chat",
+    ],
+    "messages": [
+        "messages-auth-401",
+        "messages-unknown-model",
+        "messages-basic",
     ],
 }
 
