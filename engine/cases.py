@@ -17,6 +17,12 @@ Neither carries a request-body builder. Building the bytes to send is the
 runner's job and arrives in Phase 5; until then nothing here can execute, which
 is the correct amount of capability for endpoints that only describe.
 
+SUITES NO LONGER LIVE HERE (2026-12-24). They are generated from the TypeScript
+suites into `scenario_data.py` by `scripts/gen-scenario-bodies.mjs`, with the
+bodies, so a scenario added to a suite file in the client-sdk repo reaches this
+endpoint and the runner in one step. Each scenario carries `probe` when it hides
+a marker - the one part of an expectation the page needs.
+
 Python literals rather than a JSON data file, for two reasons: it is how this
 repo already writes its own cases (`KEYS`, `TOOL_WEATHER` in `_toolgov.py`),
 and a literal can carry a comment where a JSON file cannot. Phase 1 considered
@@ -25,6 +31,7 @@ and rejected a language-neutral format - only the server reads these.
 ORDER IS PART OF THE CONTRACT. The differ compares these as lists, so
 reordering a case or a key is a difference. Append rather than insert.
 """
+from .scenario_data import SUITES as _GENERATED_SUITES
 
 #: The surfaces a prompt case can be sent to, in the order the UI offers them.
 PROMPT_SURFACES = [
@@ -217,203 +224,6 @@ PROMPT_CASES = [
     },
 ]
 
-SUITES = [
-    {
-        "id": "conformance",
-        "title": "Client conformance",
-        "description": "What an OpenAI-compatible client is entitled to assume. Mostly free — these are rejections, not generations.",
-        "scenarios": [
-            {
-                "id": "auth-401",
-                "title": "No credential → 401 in the OpenAI error format",
-                "why": "The front door. An SDK must be able to parse this to tell the developer their key is wrong.",
-                "surface": "chat.completions",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "unknown-model",
-                "title": "Unroutable model → clean 4xx naming it",
-                "why": "Should be a parseable client error, not a 500 and not a silent fallback.",
-                "surface": "chat.completions",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "empty-messages",
-                "title": "Empty messages array → 400",
-                "why": "A degenerate request should be refused, ideally by the gateway rather than the provider.",
-                "surface": "chat.completions",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "stop-as-string",
-                "title": "stop as a string → 400",
-                "why": "OpenAI accepts a bare string. The gateway turns it into a blank stop sequence and the provider refuses.",
-                "surface": "chat.completions",
-                "spends": False,
-                "reference": "measured",
-                "landmine": "LM-3",
-            },
-            {
-                "id": "content-as-array",
-                "title": "content as an array of parts → 200",
-                "why": "Was a known gateway bug (LANDMINE-2) and is fixed. Kept so it is caught if it comes back.",
-                "surface": "chat.completions",
-                "spends": True,
-                "reference": "measured",
-            },
-            {
-                "id": "unknown-param-ignored",
-                "title": "Unrecognised parameter is ignored, not rejected",
-                "why": "Forward compatibility: a client on a newer SDK must not be broken by a field the gateway has not heard of.",
-                "surface": "chat.completions",
-                "spends": True,
-                "reference": "measured",
-            },
-        ],
-    },
-    {
-        "id": "surfaces",
-        "title": "Surfaces",
-        "description": "Does each endpoint work at all, and does its response read the way its shape promises?",
-        "scenarios": [
-            {
-                "id": "chat-basic",
-                "title": "Chat completions returns text",
-                "why": "The call almost every customer makes.",
-                "surface": "chat.completions",
-                "spends": True,
-                "reference": "measured",
-            },
-            {
-                "id": "responses-basic",
-                "title": "Responses returns output",
-                "why": "OpenAI's newer surface, with a different response shape the client must read.",
-                "surface": "responses",
-                "spends": True,
-                "reference": "measured",
-            },
-            {
-                "id": "responses-shorthand-continuation",
-                "title": "Responses drops a shorthand user turn once tool items are present",
-                "why": "OpenAI's documented tool-continuation uses the shorthand `{role, content}` input item. The gateway accepts it alone, drops it when tool items follow, and then reports \"must start with a user message\" about a request that starts with one. Any client following the documented pattern hits this, and the error sends them looking for something that is already there.",
-                "surface": "responses",
-                "spends": True,
-                "reference": "openai",
-                "notImplemented": "The gateway now ACCEPTS this request (200) but still drops the shorthand user turn, so the model answers without ever seeing the question. Re-measured 2026-09-06: the paired explicit scenario answers \"The current temperature in Paris is 21C\"; this one answers \"I'm ready to help! It looks like I have access to several useful tools\" — same request, same model, no question in view. Workaround remains the explicit message item.",
-            },
-            {
-                "id": "responses-explicit-continuation",
-                "title": "The same continuation with an explicit message item is accepted",
-                "why": "The other half of the pair, and the workaround. Proves the tool items are fine and the shorthand user turn is what gets dropped — without it, the failure above looks like a problem with the tool items.",
-                "surface": "responses",
-                "spends": True,
-                "reference": "openai",
-            },
-            {
-                "id": "responses-smart-router",
-                "title": "The smart-router name is not routed on Responses → 404",
-                "why": "Smart routing runs on /v1/chat/completions and /v1/messages only. On /v1/responses the router name is looked up as an ordinary model and refused with 404 model_not_found, so a client moving from chat to Responses loses routing with nothing but that 404 to say so. A pass means that is still true; a failure means Responses started routing, or the org renamed its router, and this row should change.",
-                "surface": "responses",
-                "spends": False,
-                "reference": "measured",
-            },
-        ],
-    },
-    {
-        "id": "mcp",
-        "title": "MCP",
-        "description": "The MCP surface, measured against the MCP specification rather than against what this gateway currently does — the implementation is still landing, so a “not built yet” result here is expected, not a defect. All free. Per-tool policy and x-mcp-servers scoping need at least one configured server and are not checked here.",
-        "scenarios": [
-            {
-                "id": "mcp-tools-list-shape",
-                "title": "tools/list answers a JSON-RPC result with a tools array",
-                "why": "The shape every off-the-shelf MCP client reads. An empty array is a valid answer; a missing `result.tools` is not, because a client cannot tell \"no tools\" from \"malformed reply\".",
-                "surface": "mcp.aggregate",
-                "spends": False,
-                "reference": "mcp-spec",
-            },
-            {
-                "id": "mcp-session-id",
-                "title": "The Streamable HTTP endpoint assigns an Mcp-Session-Id",
-                "why": "Under the MCP Streamable HTTP transport a server that wants a session assigns the id and the client echoes it on later requests. Measured 2026-08-31 no such header came back, so a client cannot hold a session across calls — every request starts cold.",
-                "surface": "mcp.aggregate",
-                "spends": False,
-                "reference": "mcp-spec",
-                "notImplemented": "No Mcp-Session-Id was returned. Session continuity across MCP calls is not available to a client yet.",
-            },
-            {
-                "id": "mcp-servers-listing",
-                "title": "The server listing has the expected shape",
-                "why": "A console or an agent needs to enumerate entitlement before doing anything else. An empty list is fine; a missing `servers` key is not.",
-                "surface": "mcp.servers",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "mcp-unknown-method",
-                "title": "An unknown JSON-RPC method is refused in the JSON-RPC error shape",
-                "why": "JSON-RPC says an unknown method returns an `error` object with a code, not an HTTP failure or a bare string. A client dispatching on the error code needs that shape.",
-                "surface": "mcp.aggregate",
-                "spends": False,
-                "reference": "mcp-spec",
-            },
-        ],
-    },
-    {
-        "id": "governance",
-        "title": "Governance gates",
-        "description": "The rejections that are supposed to happen. All free — none reaches a provider.",
-        "scenarios": [
-            {
-                "id": "model-denied",
-                "title": "A model outside the key’s allowlist → 403, named",
-                "why": "Must be distinguishable from \"no such model\", or an operator cannot tell a permission problem from a typo.",
-                "surface": "tokens.count",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "gate-applies-off-chat",
-                "title": "The allowlist applies on non-generating surfaces too",
-                "why": "A gate that only guards the expensive endpoint is not a gate.",
-                "surface": "tokens.count",
-                "spends": False,
-                "reference": "measured",
-            },
-        ],
-    },    {
-        "id": "messages",
-        "title": "Anthropic Messages",
-        "description": "POST /v1/messages — what Claude Code, Claude Desktop and the Anthropic SDK send. This route serves Claude models only, so run it with a Claude model (Anthropic or Bedrock). The two refusals are free and need no particular model.",
-        "scenarios": [
-            {
-                "id": "messages-auth-401",
-                "title": "No credential → 401, still in the OpenAI error format",
-                "why": "An Anthropic client reads `error.type` out of `{\"type\":\"error\",\"error\":{...}}`. The sign-in check answers every /v1 route in the OpenAI error format, so on this route the Anthropic SDK raises an AuthenticationError carrying no type and no code. A match means that bug is still there.",
-                "surface": "messages",
-                "spends": False,
-                "reference": "measured",
-                "landmine": "F-18",
-            },
-            {
-                "id": "messages-unknown-model",
-                "title": "Unroutable model → 4xx in the Anthropic error format, naming it",
-                "why": "Past the auth check, the Messages handler answers in Anthropic's shape — and differently from chat: 400 invalid_request_error (\"model is not available\") where chat says 404 model_not_found, or 403 permission_error first when the key has an allowlist. A client serving both surfaces has to handle both.",
-                "surface": "messages",
-                "spends": False,
-                "reference": "measured",
-            },
-            {
-                "id": "messages-basic",
-                "title": "Messages returns text and usage",
-                "why": "The call Claude Code makes on every turn. The answer is `content[]` blocks with a `stop_reason`, and usage is input/output tokens — a different shape from chat that a client must read.",
-                "surface": "messages",
-                "spends": True,
-                "reference": "anthropic",
-            },
-        ],
-    },
-]
+#: The scenario suites. GENERATED from the TypeScript suites into
+#: `scenario_data.py` - see the note at the top of this module.
+SUITES = _GENERATED_SUITES

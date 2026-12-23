@@ -372,10 +372,16 @@ def classify_stream(status, headers, chunks):
         return classify(status, headers, None)
     err = normalize_error(body)
     if err.get("code") == "guardrail_violation":
-        return classify(400, headers, body)
+        verdict = classify(400, headers, body)
+        # The stream had already opened, so the model was answering: a block
+        # now is an output block, unless the frame itself says otherwise.
+        verdict.setdefault("guardrailStage", "output")
+        return verdict
     implied = _STREAM_ERROR_STATUS.get(err.get("type"), 502)
     verdict = classify(implied, headers, body)
     verdict["detail"] = "Stream broke after it started: %s" % verdict["detail"]
+    if verdict["kind"] == "guardrail":
+        verdict.setdefault("guardrailStage", "output")
     return verdict
 
 

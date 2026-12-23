@@ -1,14 +1,16 @@
-"""SDK compare with the official Python SDKs: how /api/compare routes them.
+"""SDK compare: how /api/compare routes each client to its runner.
 
-`engine/pysdk.py` drives the packages and has its own tests. These cover the
-wiring only, with `run_sdk` and `run_probe` replaced by fakes, so no SDK runs
-and no gateway is called:
+The runners (engine/pysdk.py, engine/frameworks.py, engine/cliclients.py and
+the Node probe) have their own tests. These cover the wiring only, with every
+runner replaced by a fake, so no client runs and no gateway is called:
 
   * `openai-python` / `anthropic-python` go to pysdk, each with the credential
     style that SDK uses by default, and come back as ordinary outcomes;
+  * the docs' frameworks and `requests` go to frameworks.py, `curl` and
+    `go-openai` to cliclients.py, in the docs' order;
   * the Node modes still go to the probe, and raw HTTP is untouched;
-  * a missing package is a 503 that names it, a refused body a 400;
-  * /api/config reports the installed version of every SDK.
+  * a missing package or runner is a 503 that names it, a refused body a 400;
+  * /api/config reports the installed version of every client.
 """
 
 import pytest
@@ -21,6 +23,11 @@ from engine.store import ExchangeStore
 from . import _fakes
 
 KEY = _fakes.KEY
+# The runner modules' mode lists, as agreed; patched in so these tests do not
+# depend on those modules existing.
+FRAMEWORK_MODES = ("langchain", "langgraph", "llamaindex", "litellm", "crewai",
+                   "openai-agents", "requests")
+CLI_MODES = ("curl", "go-openai")
 CHAT_BODY = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
 MESSAGES_BODY = {"model": "claude-haiku-4-5", "max_tokens": 16,
                  "messages": [{"role": "user", "content": "hi"}]}
@@ -53,7 +60,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_registry", TargetRegistry(cfg))
     monkeypatch.setattr(app, "_store", ExchangeStore(50))
 
-    calls = {"sdk": [], "probe": [], "raw": []}
+    calls = {"sdk": [], "probe": [], "raw": [], "framework": [], "cli": []}
 
     def fake_run_sdk(sdk, surface_id, base_url, secret, scheme, body, **kw):
         calls["sdk"].append({"sdk": sdk, "surface": surface_id, "base": base_url,
@@ -68,12 +75,28 @@ def lab(tmp_path, monkeypatch):
         return {"mode": mode, "ok": True, "attempts": [attempt(mode, surface_id, "/v1/chat/completions")],
                 "sdkHeaders": []}
 
+    def fake_run_framework(mode, surface_id, base_url, secret, body, **kw):
+        calls["framework"].append({"mode": mode, "surface": surface_id, "base": base_url,
+                                   "secret": secret, "body": body, **kw})
+        return {"mode": mode, "ok": True, "attempts": [attempt(mode, surface_id, "/v1/x")],
+                "sdkHeaders": []}
+
+    def fake_run_cli(mode, surface_id, base_url, secret, body, **kw):
+        calls["cli"].append({"mode": mode, "surface": surface_id, "base": base_url,
+                             "secret": secret, "body": body, **kw})
+        return {"mode": mode, "ok": True, "attempts": [attempt(mode, surface_id, "/v1/x")],
+                "sdkHeaders": []}
+
     def fake_request(method, url, headers=None, data=None, **_kw):
         calls["raw"].append({"url": url, "headers": dict(headers)})
         return _fakes.FakeResponse(200, _fakes.CHAT_OK, _fakes.OK_HEADERS)
 
     monkeypatch.setattr(app, "run_sdk", fake_run_sdk)
     monkeypatch.setattr(app, "run_probe", fake_run_probe)
+    monkeypatch.setattr(app, "FRAMEWORK_MODES", FRAMEWORK_MODES)
+    monkeypatch.setattr(app, "run_framework", fake_run_framework)
+    monkeypatch.setattr(app, "CLI_MODES", CLI_MODES)
+    monkeypatch.setattr(app, "run_cli", fake_run_cli)
     monkeypatch.setattr("engine.transport.requests.request", fake_request)
     return app, TestClient(app.app), calls
 
@@ -123,7 +146,7 @@ def test_raw_node_and_python_run_in_the_order_offered(lab):
     _app, client, calls = lab
     res = compare(client, "chat.completions", CHAT_BODY,
                   ["openai-python", "openai-sdk", "raw"])
-    assert [o["mode"] for o in res.json()["outcomes"]] == ["raw", "openai-sdk", "openai-python"]
+    assert [o["mode"] for o in res.json()["outcomes"]] == ["raw", "openai-python", "openai-sdk"]
     assert [c["mode"] for c in calls["probe"]] == ["openai-sdk"]
     assert [c["sdk"] for c in calls["sdk"]] == ["openai-python"]
     assert len(calls["raw"]) == 1
@@ -165,9 +188,89 @@ def test_config_reports_every_sdk_version(lab, monkeypatch):
                         lambda: {"openai-python": "2.30.0", "anthropic-python": None})
     monkeypatch.setattr(app, "_node_sdk_version",
                         lambda pkg: {"openai": "4.104.0", "@anthropic-ai/sdk": "0.32.1"}[pkg])
+    monkeypatch.setattr(app, "framework_versions",
+                        lambda: {"langchain": "0.3.1", "crewai": None})
+    monkeypatch.setattr(app, "cli_versions", lambda: {"curl": "8.9.1", "go-openai": None})
     versions = client.get("/api/config").json()["sdkVersions"]
     assert versions == {"openai-sdk": "4.104.0", "anthropic-sdk": "0.32.1",
-                        "openai-python": "2.30.0", "anthropic-python": None}
+                        "openai-python": "2.30.0", "anthropic-python": None,
+                        "langchain": "0.3.1", "crewai": None,
+                        "curl": "8.9.1", "go-openai": None}
+
+
+def test_a_framework_goes_to_frameworks_with_the_key_and_retries(lab):
+    _app, client, calls = lab
+    res = compare(client, "chat.completions", CHAT_BODY, ["langchain"], maxRetries=1)
+    assert res.status_code == 200
+    [call] = calls["framework"]
+    assert call["mode"] == "langchain" and call["surface"] == "chat.completions"
+    assert call["secret"] == KEY and call["base"] == "http://gateway.test"
+    assert call["body"] == CHAT_BODY and call["max_retries"] == 1
+    assert calls["sdk"] == calls["probe"] == calls["cli"] == []
+    [outcome] = res.json()["outcomes"]
+    assert outcome["mode"] == "langchain" and outcome["ok"] is True
+    assert outcome["attempts"][0]["credential"]["kind"] == "api_key"
+    assert KEY not in res.text
+
+
+def test_curl_and_go_go_to_the_cli_runner_without_a_retry_setting(lab):
+    _app, client, calls = lab
+    res = compare(client, "chat.completions", CHAT_BODY, ["go-openai", "curl"])
+    assert res.status_code == 200
+    assert [c["mode"] for c in calls["cli"]] == ["curl", "go-openai"]
+    assert all(c["secret"] == KEY and "max_retries" not in c for c in calls["cli"])
+    assert calls["framework"] == []
+
+
+def test_every_chat_client_runs_once_in_the_docs_order(lab):
+    _app, client, calls = lab
+    docs_order = ["raw", "openai-python", "langchain", "openai-sdk", "curl", "requests",
+                  "langgraph", "llamaindex", "go-openai", "litellm", "crewai",
+                  "openai-agents"]
+    res = compare(client, "chat.completions", CHAT_BODY, list(reversed(docs_order)))
+    assert [o["mode"] for o in res.json()["outcomes"]] == docs_order
+    assert [c["mode"] for c in calls["framework"]] == [
+        "langchain", "requests", "langgraph", "llamaindex", "litellm", "crewai",
+        "openai-agents"]
+    assert [c["mode"] for c in calls["cli"]] == ["curl", "go-openai"]
+    assert [c["mode"] for c in calls["probe"]] == ["openai-sdk"]
+    assert [c["sdk"] for c in calls["sdk"]] == ["openai-python"]
+
+
+def test_responses_offers_only_the_docs_four(lab):
+    _app, client, calls = lab
+    res = compare(client, "responses", {"model": "m", "input": "hi"},
+                  ["requests", "curl", "langchain", "openai-sdk", "openai-python"])
+    assert [o["mode"] for o in res.json()["outcomes"]] == [
+        "openai-python", "openai-sdk", "curl", "requests"]
+    assert [c["mode"] for c in calls["framework"]] == ["requests"]
+    refused = compare(client, "responses", {"model": "m", "input": "hi"}, ["langchain"])
+    assert refused.status_code == 400
+
+
+def test_a_client_whose_runner_is_not_there_is_a_503(lab, monkeypatch):
+    app, client, calls = lab
+    monkeypatch.setattr(app, "FRAMEWORK_MODES", ())
+    res = compare(client, "chat.completions", CHAT_BODY, ["litellm"])
+    assert res.status_code == 503
+    assert "litellm" in res.json()["error"]
+    assert calls["framework"] == []
+
+
+def test_a_missing_framework_package_is_a_503_and_a_refused_body_a_400(lab, monkeypatch):
+    app, client, _calls = lab
+
+    def missing(*_a, **_kw):
+        raise SdkUnavailable("crewai")
+    monkeypatch.setattr(app, "run_framework", missing)
+    res = compare(client, "chat.completions", CHAT_BODY, ["crewai"])
+    assert res.status_code == 503 and "crewai" in res.json()["error"]
+
+    def refused(*_a, **_kw):
+        raise ValueError("body must be a JSON object")
+    monkeypatch.setattr(app, "run_cli", refused)
+    res = compare(client, "chat.completions", CHAT_BODY, ["curl"])
+    assert res.status_code == 400 and "JSON object" in res.json()["error"]
 
 
 def test_a_node_package_that_is_not_beside_the_repo_reads_as_none(tmp_path, monkeypatch):

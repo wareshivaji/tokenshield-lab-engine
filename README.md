@@ -30,7 +30,7 @@ belongs to the client-sdk checkout, and it is gitignored there.
 
     python -m pytest engine/tests -q
 
-384 tests, no gateway and no credential required — they cover the pure logic:
+504 tests, no gateway and no credential required — they cover the pure logic:
 classification, redaction, masking, the SSE parser, rounding, the surface
 tables. The gateway-touching behaviour is gated from the client-sdk repo by
 four parity scripts.

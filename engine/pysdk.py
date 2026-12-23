@@ -116,8 +116,8 @@ _CALL_OPTIONS = frozenset(["extra_headers", "extra_query", "extra_body", "timeou
 class SdkUnavailable(ProbeUnavailable):
     """The SDK package is not installed: a broken lab, not a finding."""
 
-    def __init__(self, package):
-        super().__init__("The %s Python package is not installed. "
+    def __init__(self, package, message=None):
+        super().__init__(message or "The %s Python package is not installed. "
                          "Install it with: py -3 -m pip install %s" % (package, package))
         self.package = package
 
@@ -142,63 +142,104 @@ def _http_package(sdk_module):
     raise ProbeUnavailable("Cannot tell which httpx package %s uses" % sdk_module.__name__)
 
 
+def _ms_since(t0):
+    return round2((time.perf_counter() - t0) * 1000)
+
+
+def _open_attempt(request, mode, surface_id, sdk_headers):
+    """The request half of an attempt record, taken before anything is sent."""
+    sent = dict(request.headers.items())
+    sdk_headers.update(name for name in sent if name not in OUR_HEADERS)
+    # Masked before the record exists, so no later path can leak it.
+    attempt = {
+        "surface": surface_id,
+        "mode": mode,
+        "method": request.method,
+        "url": str(request.url),
+        "requestHeaders": redact_headers(sent),
+    }
+    raw = request.read()
+    if raw:
+        attempt["bodyText"] = raw.decode("utf-8", "replace")
+        parsed = _try_parse_json(attempt["bodyText"])
+        if parsed is not None:
+            attempt["body"] = parsed
+    attempt.update(startedAt=_now_iso(), ttfbMs=0, totalMs=0)
+    return attempt
+
+
+def _close_on_error(http, attempt, error, t0, timeout_ms, attempts):
+    attempt["totalMs"] = _ms_since(t0)
+    attempt["transportError"] = (
+        "Timed out after %dms" % timeout_ms
+        if isinstance(error, http.TimeoutException)
+        else str(error) or type(error).__name__)
+    attempts.append(attempt)
+
+
+def _close_with_response(http, attempt, response, content, t0, attempts):
+    """Record the response and return the copy the SDK reads instead."""
+    attempt["totalMs"] = _ms_since(t0)
+    attempt["status"] = response.status_code
+    attempt["statusText"] = response.reason_phrase
+    attempt["responseHeaders"] = {k.lower(): v for k, v in response.headers.items()}
+    text = content.decode("utf-8", "replace")
+    if text:
+        attempt["responseBodyText"] = text
+    attempts.append(attempt)
+
+    # The body is already read and decoded, so the copy drops the
+    # headers that would make the SDK decode it again.
+    replay = [(k, v) for k, v in response.headers.multi_items()
+              if k.lower() not in ("content-encoding", "content-length")]
+    return http.Response(response.status_code, headers=replay, content=content,
+                         extensions=response.extensions)
+
+
 def _recording_transport(http, inner, sdk, surface_id, timeout_ms, attempts, sdk_headers):
     """A transport that records each attempt, then hands the SDK a replay."""
 
     class Recording(http.BaseTransport):
         def handle_request(self, request):
-            sent = dict(request.headers.items())
-            sdk_headers.update(name for name in sent if name not in OUR_HEADERS)
-            # Masked before the record exists, so no later path can leak it.
-            attempt = {
-                "surface": surface_id,
-                "mode": sdk,
-                "method": request.method,
-                "url": str(request.url),
-                "requestHeaders": redact_headers(sent),
-            }
-            raw = request.read()
-            if raw:
-                attempt["bodyText"] = raw.decode("utf-8", "replace")
-                parsed = _try_parse_json(attempt["bodyText"])
-                if parsed is not None:
-                    attempt["body"] = parsed
-            attempt.update(startedAt=_now_iso(), ttfbMs=0, totalMs=0)
-
+            attempt = _open_attempt(request, sdk, surface_id, sdk_headers)
             t0 = time.perf_counter()
             try:
                 response = inner.handle_request(request)
-                attempt["ttfbMs"] = round2((time.perf_counter() - t0) * 1000)
+                attempt["ttfbMs"] = _ms_since(t0)
                 content = response.read()
             except Exception as error:
-                attempt["totalMs"] = round2((time.perf_counter() - t0) * 1000)
-                attempt["transportError"] = (
-                    "Timed out after %dms" % timeout_ms
-                    if isinstance(error, http.TimeoutException)
-                    else str(error) or type(error).__name__)
-                attempts.append(attempt)
+                _close_on_error(http, attempt, error, t0, timeout_ms, attempts)
                 # Re-raised so the SDK's own retry and error handling run.
                 raise
-            attempt["totalMs"] = round2((time.perf_counter() - t0) * 1000)
-            attempt["status"] = response.status_code
-            attempt["statusText"] = response.reason_phrase
-            attempt["responseHeaders"] = {k.lower(): v for k, v in response.headers.items()}
-            text = content.decode("utf-8", "replace")
-            if text:
-                attempt["responseBodyText"] = text
-            attempts.append(attempt)
-
-            # The body is already read and decoded, so the copy drops the
-            # headers that would make the SDK decode it again.
-            replay = [(k, v) for k, v in response.headers.multi_items()
-                      if k.lower() not in ("content-encoding", "content-length")]
-            return http.Response(response.status_code, headers=replay, content=content,
-                                 extensions=response.extensions)
+            return _close_with_response(http, attempt, response, content, t0, attempts)
 
         def close(self):
             inner.close()
 
     return Recording()
+
+
+def _async_recording_transport(http, inner, mode, surface_id, timeout_ms, attempts, sdk_headers):
+    """The same recorder for an async client (the OpenAI Agents SDK uses AsyncOpenAI)."""
+
+    class AsyncRecording(http.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await request.aread()
+            attempt = _open_attempt(request, mode, surface_id, sdk_headers)
+            t0 = time.perf_counter()
+            try:
+                response = await inner.handle_async_request(request)
+                attempt["ttfbMs"] = _ms_since(t0)
+                content = await response.aread()
+            except Exception as error:
+                _close_on_error(http, attempt, error, t0, timeout_ms, attempts)
+                raise
+            return _close_with_response(http, attempt, response, content, t0, attempts)
+
+        async def aclose(self):
+            await inner.aclose()
+
+    return AsyncRecording()
 
 
 def _client(sdk_module, package, base_url, key, scheme, timeout_ms, max_retries, transport):

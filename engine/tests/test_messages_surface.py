@@ -19,8 +19,8 @@ from engine.classify import reclassify_stream_exchange
 from engine.probe import exchange_from_attempt
 from engine.scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
 from engine.scenarios import evaluate_scenario
-from engine.surfaces import (ANTHROPIC_SDK_SURFACES, OPENAI_SDK_SURFACES, STREAMABLE,
-                             SURFACES, is_streamable, read_output, read_usage,
+from engine.surfaces import (ANTHROPIC_SDK_SURFACES, CLIENT_MODES, OPENAI_SDK_SURFACES,
+                             STREAMABLE, SURFACES, is_streamable, read_output, read_usage,
                              sdk_modes_for, surface_by_id)
 from engine.tests import _fakes
 from engine.transport import Transport
@@ -40,9 +40,29 @@ def test_messages_is_a_surface_with_its_own_family():
 
 def test_the_anthropic_sdk_is_offered_on_messages_and_only_there():
     assert sdk_modes_for("messages") == ["raw", "anthropic-sdk", "anthropic-python"]
-    assert sdk_modes_for("chat.completions") == ["raw", "openai-sdk", "openai-python"]
-    assert sdk_modes_for("responses") == ["raw", "openai-sdk", "openai-python"]
     assert sdk_modes_for("mcp.servers") == ["raw"]
+
+
+def test_chat_and_responses_offer_the_docs_clients_in_the_docs_order():
+    # cloudgov-ui models/model-samples.ts: CLIENTS for chat completions,
+    # CLIENTS_FOR.responses for responses. `raw` first, as the lab's baseline.
+    assert sdk_modes_for("chat.completions") == [
+        "raw", "openai-python", "langchain", "openai-sdk", "curl", "requests",
+        "langgraph", "llamaindex", "go-openai", "litellm", "crewai", "openai-agents"]
+    assert sdk_modes_for("responses") == ["raw", "openai-python", "openai-sdk", "curl",
+                                          "requests"]
+
+
+def test_every_client_offered_has_a_runner():
+    """Once both runner modules exist: a client the UI offers that no runner
+    takes would only ever answer 503."""
+    frameworks = pytest.importorskip("engine.frameworks")
+    cliclients = pytest.importorskip("engine.cliclients")
+    import engine.app as app
+    runners = (set(app.PYTHON_SDK_SCHEME) | set(app.NODE_SDK_PACKAGES)
+               | set(frameworks.FRAMEWORK_MODES) | set(cliclients.CLI_MODES))
+    offered = {mode for modes in CLIENT_MODES.values() for mode in modes}
+    assert offered == runners
 
 
 def test_output_is_read_from_text_blocks_with_the_stop_reason():
@@ -268,11 +288,19 @@ def test_the_python_and_typescript_surface_tables_match():
                           source).group(1)
     assert tuple(re.findall(r"'([^']+)'", anthropic)) == ANTHROPIC_SDK_SURFACES
 
-    # sdkModesFor adds each vendor's SDK in both languages, in this order -
-    # the same modes sdk_modes_for adds, so the UI never offers a client the
-    # engine would refuse.
-    pushed = [tuple(re.findall(r"'([^']+)'", args))
-              for args in re.findall(r"modes\.push\(([^)]*)\)", source)]
-    assert pushed == [("openai-sdk", "openai-python"), ("anthropic-sdk", "anthropic-python")]
-    assert sdk_modes_for("chat.completions")[1:] == list(pushed[0])
-    assert sdk_modes_for("messages")[1:] == list(pushed[1])
+    # The same clients per surface, in the same order, so the UI never offers a
+    # client the engine would refuse.
+    block = re.search(r"CLIENT_MODES: [^=]*= \{(.*?)\n\};", source, re.S).group(1)
+    ts_modes = {key: tuple(re.findall(r"'([^']+)'", modes))
+                for key, modes in re.findall(r"'?([\w.]+)'?: \[([^\]]*)\]", block)}
+    assert ts_modes == CLIENT_MODES
+
+
+@pytest.mark.skipif(not _TS_SURFACES.exists(), reason="client-sdk checkout not beside this repo")
+def test_the_ui_knows_which_clients_do_not_stream():
+    frameworks = pytest.importorskip("engine.frameworks")
+    cliclients = pytest.importorskip("engine.cliclients")
+    source = _TS_SURFACES.read_text(encoding="utf-8")
+    listed = re.search(r"NO_STREAM_MODES: [^=]*= \[([^\]]*)\]", source).group(1)
+    assert set(re.findall(r"'([^']+)'", listed)) == (
+        set(frameworks.NO_STREAM_MODES) | set(cliclients.NO_STREAM_MODES))

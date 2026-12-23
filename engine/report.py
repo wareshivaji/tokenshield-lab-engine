@@ -10,12 +10,17 @@ verified against a local LiteLLM here". It has been since 2026-09-06 - LiteLLM
 The wording is kept identical to the TypeScript on purpose: correcting it here
 alone would fail the gate for a reason unrelated to the migration. Fix both
 sides together, as a separate change.
+
+Since the model matrix (2026-12-24): a run on more than one model lists them
+and adds a Model column; a run with probe rows names its marker and adds a
+third note. Same in the TypeScript, byte for byte.
 """
+from .scenarios import DEFAULT_MARKER_KIND, MARKERS
 
 #: The tally keys in the order the summary line reads them. Order matters: the
 #: line is prose, and reordering it would change the output byte-for-byte.
 _TALLY_ORDER = ("pass", "fail", "landmine-present", "landmine-changed",
-                "not-implemented", "inconclusive", "error")
+                "not-implemented", "inconclusive", "unsupported", "error")
 
 
 def report_to_markdown(report):
@@ -23,7 +28,18 @@ def report_to_markdown(report):
     lines.append("# %s" % report["suiteTitle"])
     lines.append("")
     lines.append("- Run: %s (%d ms)" % (report["startedAt"], round(report["durationMs"])))
-    lines.append("- Model: `%s`, embeddings `%s`" % (report["model"], report["embedModel"]))
+    # Reports exported before the model matrix have no `models`.
+    models = report.get("models") or [report["model"]]
+    many_models = len(models) > 1
+    if many_models:
+        lines.append("- Models: %s, embeddings `%s`"
+                     % (", ".join("`%s`" % m for m in models), report["embedModel"]))
+    else:
+        lines.append("- Model: `%s`, embeddings `%s`" % (report["model"], report["embedModel"]))
+    probed = any(r.get("probe") is not None for r in report["results"])
+    if probed:
+        kind = report.get("markerKind") or DEFAULT_MARKER_KIND
+        lines.append("- Marker: %s `%s`" % (kind, MARKERS[kind]["marker"]))
     for t in report["targets"]:
         lines.append("- Target **%s**: `%s` · key `%s`"
                      % (t["label"], t["baseUrl"], t["keyAlias"] or "none"))
@@ -31,15 +47,18 @@ def report_to_markdown(report):
     tally = report["tally"]
     lines.append(
         "**%d pass · %d fail · %d landmine still present · %d landmine changed · "
-        "%d not yet implemented · %d inconclusive · %d error**"
-        % tuple(tally[k] for k in _TALLY_ORDER)
+        "%d not yet implemented · %d inconclusive · %d unsupported · %d error**"
+        % tuple(tally.get(k, 0) for k in _TALLY_ORDER)
     )
     lines.append("")
-    lines.append("| Target | Scenario | Outcome | Ref | HTTP | Verdict | Envelope | Notes |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lead = "| Model " if many_models else ""
+    lines.append(lead + "| Target | Scenario | Outcome | Ref | HTTP | Verdict | Envelope | Notes |")
+    lines.append(("|---" if many_models else "") + "|---|---|---|---|---|---|---|---|")
     for r in report["results"]:
-        notes = "; ".join(r["failures"]) if r["failures"] else ""
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s |"
+        probe = r.get("probe")
+        notes = "; ".join(([probe["location"]] if probe is not None else []) + r["failures"])
+        model = "| %s " % (r.get("model") or "—") if many_models else ""
+        lines.append(model + "| %s | %s | %s | %s | %s | %s | %s | %s |"
                      % (r["targetLabel"], r["title"], r["outcome"], r["reference"],
                         r["status"] if r["status"] is not None else "—",
                         r["verdict"], r["envelope"], notes))
@@ -60,4 +79,13 @@ def report_to_markdown(report):
         "`measured` only records what this gateway was observed doing once, and cannot tell you "
         "that behaviour is correct."
     )
+    if probed:
+        lines.append("")
+        lines.append(
+            "> A probe row hides the marker, a made-up value, in what we send or asks the model to "
+            "produce it, and passes when a guardrail blocks it. `LEAK` in its notes means the "
+            "marker reached the client; `not blocked` means it reached the model unchecked. An "
+            "`unsupported` row means the provider or a validation step refused the request itself "
+            "(a 4xx that is not a guardrail block), so the guardrail was never asked."
+        )
     return "\n".join(lines)

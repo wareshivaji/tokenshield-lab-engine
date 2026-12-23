@@ -230,17 +230,24 @@ OPENAI_SDK_SURFACES = ("chat.completions", "responses")
 ANTHROPIC_SDK_SURFACES = ("messages",)
 
 
-def sdk_modes_for(surface_id):
-    """The clients that can send this surface, in the order the UI offers them.
+#: The clients each surface can be sent with, besides `raw`, in the order the UI
+#: offers them. For chat completions and responses these are the clients our
+#: docs tell customers they can use, with the docs' order (cloudgov-ui
+#: models/model-samples.ts, CLIENTS and CLIENTS_FOR): every one for chat
+#: completions, four for responses. Messages keeps the Anthropic SDK in Node and
+#: Python. Who runs each mode: `openai-sdk` / `anthropic-sdk` the Node probe,
+#: `openai-python` / `anthropic-python` engine/pysdk.py, `curl` / `go-openai`
+#: engine/cliclients.py, the rest engine/frameworks.py.
+CLIENT_MODES = {
+    "chat.completions": ("openai-python", "langchain", "openai-sdk", "curl", "requests",
+                         "langgraph", "llamaindex", "go-openai", "litellm", "crewai",
+                         "openai-agents"),
+    "responses": ("openai-python", "openai-sdk", "curl", "requests"),
+    "messages": ("anthropic-sdk", "anthropic-python"),
+}
 
-    Each vendor SDK in both languages: `openai-sdk` / `anthropic-sdk` are the
-    Node packages driven by the probe, `openai-python` / `anthropic-python` the
-    official Python packages driven in-process by `engine/pysdk.py`. A vendor's
-    SDK reaches only that vendor's surfaces, in either language.
-    """
-    modes = ["raw"]
-    if surface_id in OPENAI_SDK_SURFACES:
-        modes.extend(["openai-sdk", "openai-python"])
-    if surface_id in ANTHROPIC_SDK_SURFACES:
-        modes.extend(["anthropic-sdk", "anthropic-python"])
-    return modes
+
+def sdk_modes_for(surface_id):
+    """The clients that can send this surface: `raw`, the lab's own baseline,
+    first, then CLIENT_MODES. A surface with no entry gets `raw` alone."""
+    return ["raw", *CLIENT_MODES.get(surface_id, ())]

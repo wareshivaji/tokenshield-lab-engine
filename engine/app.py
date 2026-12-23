@@ -24,7 +24,7 @@ from .cases import PROMPT_CASES, PROMPT_SURFACES, SUITES
 from .prompts import build_prompt_body, estimate_run, evaluate_prompt_outcome, \
                      summarise_prompt_result
 from .scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
-from .scenarios import OUTCOMES, evaluate_scenario
+from .scenarios import DEFAULT_MARKER_KIND, MARKERS, OUTCOMES, evaluate_scenario
 from .config import LabConfig
 from .governance import CROSS_PROVIDER_PROBES
 from .management import (alias_for, read_created_key, redact_minted_key,
@@ -40,6 +40,8 @@ from .classify import reclassify_stream_exchange
 from .surfaces import is_streamable, read_output, sdk_modes_for, surface_by_id
 from .probe import DEFAULT_PROBE, ProbeUnavailable, outcome_from_probe, run_probe
 from .pysdk import run_sdk, sdk_versions
+from .frameworks import FRAMEWORK_MODES, framework_versions, run_framework
+from .cliclients import CLI_MODES, cli_versions, run_cli
 from .tools import (extract_responses_tool_calls, extract_tool_calls,
                     looks_swallowed, summarise_turn, tool_preset_by_id)
 from .transport import VALID_SCHEMES, Transport
@@ -779,6 +781,10 @@ DEFAULT_EMBED_MODEL = "bedrock-titan-embed-v2"
 #: minutes.
 MAX_PACE_MS = 5000
 
+#: Most models one suite run may cover. Each model repeats every scenario on
+#: every target, so this bounds the calls a single click can make.
+MAX_RUN_MODELS = 8
+
 
 def _sse(event, data):
     return "event: %s\ndata: %s\n\n" % (
@@ -905,6 +911,12 @@ async def scenarios_run(request: Request):
 
     Two targets in one run is how the same suite becomes a comparison - the same
     questions asked of local and prod, with the target named on every row.
+
+    `models` (at most MAX_RUN_MODELS; falls back to `model`) does the same across
+    models: the run loops models x targets x scenarios and every row names its
+    model. `markerKind` picks the made-up value probe scenarios hide (default
+    email). A scenario whose body asks for `stream: true` is read as a stream,
+    so a guardrail that blocks mid-answer is seen as an output block.
     """
     raw = await request.json() if await request.body() else {}
     if not isinstance(raw, dict):
@@ -958,44 +970,80 @@ async def scenarios_run(request: Request):
         if isinstance(raw.get("paceMs"), (int, float)) and not isinstance(raw.get("paceMs"), bool) \
         else 0
 
+    raw_models = raw.get("models")
+    if raw_models is not None and not (
+            isinstance(raw_models, list)
+            and all(isinstance(m, str) and m.strip() for m in raw_models)):
+        return LabJSON({"error": '"models" must be a list of model names.'}, status_code=400)
+    # Duplicates dropped, order kept: the first model is the report's `model`.
+    models = list(dict.fromkeys(m.strip() for m in raw_models or [])) or [model]
+    if len(models) > MAX_RUN_MODELS:
+        return LabJSON({"error": "At most %d models per run; this one asked for %d."
+                                 % (MAX_RUN_MODELS, len(models))}, status_code=400)
+    model = models[0]
+
+    marker_kind = raw.get("markerKind")
+    if marker_kind is None:
+        marker_kind = DEFAULT_MARKER_KIND
+    if marker_kind not in MARKERS:
+        return LabJSON({"error": 'Unknown markerKind "%s". Use one of: %s.'
+                                 % (marker_kind, ", ".join(MARKERS))}, status_code=400)
+    marker = MARKERS[marker_kind]
+
     started_at = _now_iso_utc()
     t0 = time.time()
+
+    def run_one(entry, scenario, run_model, stop):
+        surface = surface_by_id(scenario["surface"])
+        if surface is None:
+            return None
+        # `unauthenticated` overrides the target's key for this one call - the
+        # front-door check has to be able to arrive without a credential.
+        unauth = scenario.get("unauthenticated") is True
+        t = entry["target"]
+        transport = Transport(
+            profile=t["profile"],
+            key_alias=None if unauth else t["keyAlias"],
+            secret=None if unauth else t["secret"],
+            scheme="none" if unauth else t["scheme"],
+            timeout_ms=_config.timeout_ms,
+            credential=None if unauth else t["credential"],
+        )
+        body = resolve_body(scenario["body"], run_model, embed_model,
+                            marker["marker"], marker["recipe"], marker["variants"])
+        if isinstance(body, dict) and body.get("stream") is True and is_streamable(surface):
+            # Read the frames, or a stream the guardrail broke mid-answer is
+            # stored as `ok` - the status was spent when the stream opened.
+            exchange = reclassify_stream_exchange(transport.stream(
+                surface["id"], surface["method"], surface["path"], body=body,
+                should_stop=stop.is_set))
+        else:
+            exchange = transport.call(surface, body)
+        _store.add(exchange)
+        return evaluate_scenario(scenario, suite["id"], exchange, entry["label"],
+                                 model=run_model, marker_kind=marker_kind)
 
     def work(emit, stop):
         results = []
         emit("start", {
             "suiteId": suite["id"],
-            "total": len(chosen) * len(resolved),
+            "total": len(chosen) * len(resolved) * len(models),
             "skippedSpending": len(scenario_ids) - len(chosen),
+            "models": models,
+            "markerKind": marker_kind,
         })
-        for entry in resolved:
-            for scenario in chosen:
-                if stop.is_set():
-                    break
-                surface = surface_by_id(scenario["surface"])
-                if surface is None:
-                    continue
-                # `unauthenticated` overrides the target's key for this one call
-                # - the front-door check has to be able to arrive without a
-                # credential.
-                unauth = scenario.get("unauthenticated") is True
-                t = entry["target"]
-                transport = Transport(
-                    profile=t["profile"],
-                    key_alias=None if unauth else t["keyAlias"],
-                    secret=None if unauth else t["secret"],
-                    scheme="none" if unauth else t["scheme"],
-                    timeout_ms=_config.timeout_ms,
-                    credential=None if unauth else t["credential"],
-                )
-                exchange = transport.call(
-                    surface, resolve_body(scenario["body"], model, embed_model))
-                _store.add(exchange)
-                result = evaluate_scenario(scenario, suite["id"], exchange, entry["label"])
-                results.append(result)
-                emit("result", result)
-                if pace_ms > 0:
-                    time.sleep(pace_ms / 1000.0)
+        for run_model in models:
+            for entry in resolved:
+                for scenario in chosen:
+                    if stop.is_set():
+                        break
+                    result = run_one(entry, scenario, run_model, stop)
+                    if result is None:
+                        continue
+                    results.append(result)
+                    emit("result", result)
+                    if pace_ms > 0:
+                        time.sleep(pace_ms / 1000.0)
 
         tally = {o: 0 for o in OUTCOMES}
         for r in results:
@@ -1006,6 +1054,8 @@ async def scenarios_run(request: Request):
             "startedAt": started_at,
             "durationMs": int((time.time() - t0) * 1000),
             "model": model,
+            "models": models,
+            "markerKind": marker_kind,
             "embedModel": embed_model,
             "targets": [{"label": e["label"], "baseUrl": e["target"]["profile"]["baseUrl"],
                          "keyAlias": e["target"]["keyAlias"]} for e in resolved],
@@ -1296,10 +1346,12 @@ def mock_mcp_reset():
 # reimplementation would answer what our reimplementation does. Customers use
 # both SDKs, so this is coverage rather than duplication.
 #
-# `raw` runs here, on the engine's own client. The two SDK modes run in the Node
-# probe (engine/probe.py -> packages/server/src/probe.ts), which does HTTP and
-# nothing else; the verdict, the gateway signal and the deep redaction happen on
-# this side, exactly once. D-7.
+# `raw` runs here, on the engine's own client. The two Node SDK modes run in the
+# Node probe (engine/probe.py -> packages/server/src/probe.ts); the official
+# Python SDKs in engine/pysdk.py; curl and Go in engine/cliclients.py; the
+# Python frameworks and requests in engine/frameworks.py. Each runner does HTTP
+# and nothing else; the verdict, the gateway signal and the deep redaction
+# happen on this side, exactly once. D-7.
 
 
 #: The credential style each official Python SDK uses out of the box: openai
@@ -1324,13 +1376,16 @@ def _node_sdk_version(package):
 
 
 def installed_sdk_versions():
-    """Every SDK SDK compare can drive, by mode, with its installed version.
+    """Every client SDK compare can drive, by mode, with its installed version.
 
-    None means not installed (or, for Node, not found beside this repo). Read
-    on each call: a `pip install` or `npm install` shows up without a restart.
+    None (or no entry) means not installed - for Node, not found beside this
+    repo - and the UI will not let it be picked. Read on each call: a
+    `pip install` or `npm install` shows up without a restart.
     """
     out = {mode: _node_sdk_version(pkg) for mode, pkg in NODE_SDK_PACKAGES.items()}
     out.update(sdk_versions())
+    out.update(framework_versions())
+    out.update(cli_versions())
     return out
 
 
@@ -1376,26 +1431,37 @@ async def compare(request: Request):
             outcomes.append(outcome)
             continue
 
+        base_url = target["profile"]["baseUrl"]
         try:
+            # Every client sends its credential the way it does by default (or
+            # as its docs sample does); the target's scheme picker steers raw
+            # HTTP only.
             if mode in PYTHON_SDK_SCHEME:
-                # In-process, no subprocess: the official Python packages. Each
-                # sends its credential the way that SDK does by default, as the
-                # Node SDKs do - the target's scheme picker steers raw HTTP only.
+                # In-process, no subprocess: the official Python packages.
                 reported = run_sdk(
-                    mode, surface["id"], target["profile"]["baseUrl"], target["secret"],
+                    mode, surface["id"], base_url, target["secret"],
                     PYTHON_SDK_SCHEME[mode], raw.get("body"),
                     timeout_ms=_config.timeout_ms, max_retries=max_retries)
-            else:
+            elif mode in NODE_SDK_PACKAGES:
                 reported = run_probe(
-                    mode, surface["id"], raw.get("body"),
-                    target["profile"]["baseUrl"], target["secret"],
+                    mode, surface["id"], raw.get("body"), base_url, target["secret"],
                     max_retries=max_retries, timeout_ms=_config.timeout_ms)
+            elif mode in FRAMEWORK_MODES:
+                reported = run_framework(
+                    mode, surface["id"], base_url, target["secret"], raw.get("body"),
+                    timeout_ms=_config.timeout_ms, max_retries=max_retries)
+            elif mode in CLI_MODES:
+                reported = run_cli(
+                    mode, surface["id"], base_url, target["secret"], raw.get("body"),
+                    timeout_ms=_config.timeout_ms)
+            else:
+                raise ProbeUnavailable("the lab has no runner for %s yet" % mode)
         except ValueError as refused:
-            # pysdk's caller errors: a body that is not a JSON object, mostly.
+            # The runners' caller errors: a body that is not a JSON object, mostly.
             return LabJSON({"error": str(refused)}, status_code=400)
         except ProbeUnavailable as unavailable:
-            # Also catches pysdk.SdkUnavailable (a subclass): a Python SDK
-            # that is not installed names the package to install.
+            # Also catches SdkUnavailable (a subclass): a client that is not
+            # installed names what to install.
             # 503, not 500 and not a fabricated outcome. "The probe would not
             # run" is a broken lab, and reporting it as an SDK failure would
             # put our own misconfiguration into the findings ledger as a
