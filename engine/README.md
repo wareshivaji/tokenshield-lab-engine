@@ -93,6 +93,8 @@ is no exchange endpoint: the token goes on every call, as
 | `azure` | `az account get-access-token --resource <app id>`, wrapped as `ts-azure-v1.…`; a person's token (`scp`) is refused here, since the gateway would answer a bare 401 |
 | `token` | pasted, sent as-is — also addable in the console as a key of kind `wif` |
 
+The Connect page can also make one: **Add credential › Workload identity: make the token here** posts `POST /api/targets/wif {alias, provider, audience, subject, region}`. The engine makes the first token at once (a sign-in problem answers 400 `wif_token_unavailable` and adds nothing), keeps the identity as a session key that renews like a `TSLAB_WIF_` line, and returns that first token once, for copying into TokenShield's "Test a token". It is not recorded anywhere.
+
 The CLIs run with an argv list, no shell and a 30 s timeout, with only names in
 argv. A token is cached until a minute before it expires and is never logged.
 If one cannot be built the call answers 400

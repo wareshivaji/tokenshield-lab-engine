@@ -27,6 +27,7 @@ from .scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
 from .scenarios import DEFAULT_MARKER_KIND, MARKERS, OUTCOMES, evaluate_scenario
 from .config import LabConfig
 from .governance import CROSS_PROVIDER_PROBES
+from .mask import mask_secret
 from .management import (alias_for, read_created_key, redact_minted_key,
                          summarise_minted_key)
 from .registry import TargetRegistry
@@ -1110,6 +1111,30 @@ async def add_key(request: Request):
     payload = dict(result["value"])
     if result.get("warning") is not None:
         payload["warning"] = result["warning"]
+    return LabJSON(payload, status_code=201)
+
+
+@app.post("/api/targets/wif")
+async def add_wif_identity(request: Request):
+    """Make a workload identity token here, from the cloud login on this
+    machine, and keep the identity as a session key that gets a new token
+    whenever the last one is about to expire.
+
+    The token comes back once, for copying into TokenShield's "Test a token";
+    it is not recorded anywhere. A sign-in problem answers 400
+    wif_token_unavailable with the command to run, and nothing is added.
+    """
+    raw = await request.json() if await request.body() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    result = _registry.add_wif_identity(
+        alias=raw.get("alias"), provider=raw.get("provider"), audience=raw.get("audience"),
+        subject=raw.get("subject"), region=raw.get("region"), build=_wif_tokens.token_for)
+    if not result["ok"]:
+        return LabJSON({"error": result["error"]}, status_code=400)
+    payload = dict(result["value"])
+    payload["token"] = result["token"]
+    payload["tokenMasked"] = mask_secret(result["token"])
     return LabJSON(payload, status_code=201)
 
 

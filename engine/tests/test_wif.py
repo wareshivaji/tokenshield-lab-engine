@@ -567,3 +567,61 @@ def test_a_pasted_token_can_be_added_as_a_session_wif_key(lab):
     sent = lab.client.post("/api/exchange", json=dict(CHAT, keyAlias="PASTED"))
     assert lab.sent[0]["headers"]["Authorization"] == "Bearer " + google
     assert sent.json()["credential"]["authMethod"] == "workload_identity"
+
+
+# ── making a token in the console: POST /api/targets/wif ──────────────────
+
+MAKE = {"alias": "MADE", "provider": "aws", "audience": AUD, "subject": "dev-sso",
+        "region": "us-east-1"}
+
+
+def test_make_token_signs_in_once_adds_the_identity_and_returns_the_token_once(lab):
+    lab.cli.answers.append((0, creds_json(), ""))
+    res = lab.client.post("/api/targets/wif", json=MAKE)
+    assert res.status_code == 201
+    body = res.json()
+    token = body["token"]
+    assert token.startswith("ts-aws-v1.") and body["tokenMasked"] != token
+    assert body["alias"] == "MADE" and body["kind"] == "wif" and body["source"] == "session"
+    assert body["wif"] == {"provider": "aws", "audience": AUD, "subject": "dev-sso"}
+    assert lab.cli.calls == [["/fake/bin/aws", "configure", "export-credentials",
+                              "--format", "process", "--profile", "dev-sso"]]
+    url = base64.urlsafe_b64decode(token.split(".", 2)[2] + "==").decode()
+    assert urlsplit(url).netloc == "sts.us-east-1.amazonaws.com"
+
+    listed = next(k for k in lab.client.get("/api/config").json()["keys"] if k["alias"] == "MADE")
+    assert listed["source"] == "session" and token not in json.dumps(listed)
+
+    # The first call reuses the token just made: no second sign-in.
+    sent = lab.client.post("/api/exchange", json=dict(CHAT, keyAlias="MADE"))
+    assert lab.sent[0]["headers"]["Authorization"] == "Bearer " + token
+    assert sent.json()["credential"] == {"kind": "wif", "provider": "aws",
+                                         "authMethod": "workload_identity"}
+    assert len(lab.cli.calls) == 1 and token not in sent.text
+
+    assert lab.client.delete("/api/targets/keys/MADE").status_code == 204
+    assert all(k["alias"] != "MADE" for k in lab.client.get("/api/config").json()["keys"])
+
+
+def test_make_token_with_an_expired_login_says_what_to_run_and_adds_nothing(lab):
+    lab.cli.answers.append((255, "", "Error loading SSO Token: Token for dev-sso is expired"))
+    res = lab.client.post("/api/targets/wif", json=MAKE)
+    assert res.status_code == 400
+    assert res.json()["error"] == "wif_token_unavailable"
+    assert "aws sso login --profile dev-sso" in res.json()["message"]
+    assert all(k["alias"] != "MADE" for k in lab.client.get("/api/config").json()["keys"])
+
+
+@pytest.mark.parametrize("change, says", [
+    ({"alias": "BOT"}, "already exists"),
+    ({"alias": ""}, "Alias is required"),
+    ({"provider": "oracle"}, "Pick AWS, Google Cloud or Azure"),
+    ({"audience": ""}, "Check the fields"),
+    ({"region": "mars-1"}, "is not an AWS region"),
+    ({"subject": "dev|us-west-2"}, "contains |"),
+    ({"provider": "gcp", "subject": "not-an-email"}, "Check the fields"),
+])
+def test_make_token_refuses_bad_fields_before_running_any_cli(lab, change, says):
+    res = lab.client.post("/api/targets/wif", json=dict(MAKE, **change))
+    assert res.status_code == 400 and says in res.json()["error"]
+    assert lab.cli.calls == []

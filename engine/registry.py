@@ -160,25 +160,16 @@ class TargetRegistry:
         secret = _trimmed(secret)
         requested_kind = _trimmed(kind)
 
-        if not alias:
-            return _fail("Alias is required — it is how the key is labelled in the UI.")
-        if len(alias) > MAX_ALIAS:
-            return _fail("Alias must be %d characters or fewer." % MAX_ALIAS)
-        if not ALIAS_PATTERN.match(alias):
-            return _fail("Alias may contain letters, numbers, hyphens and underscores, and must "
-                         "start with a letter or number.")
+        error = self._alias_format_error(alias)
+        if error is not None:
+            return _fail(error)
         if not secret:
             return _fail("Key value is required.")
         if len(secret) < MIN_SECRET:
             return _fail("That is too short to be a gateway key.")
-
-        existing = self._alias_source(alias)
-        if existing is not None:
-            return _fail(
-                'An entry named "%s" already exists (from %s). Aliases are never shadowed — pick '
-                "a different name or remove the existing one first."
-                % (alias, ".env.local" if existing == "file" else "this session")
-            )
+        error = self._alias_taken_error(alias)
+        if error is not None:
+            return _fail(error)
 
         if requested_kind == WIF_KIND:
             return self._add_wif(alias, secret)
@@ -196,6 +187,55 @@ class TargetRegistry:
                     "warning": 'Added, but this does not start with "%s" — check the kind.'
                                % expected}
         return {"ok": True, "value": value}
+
+    def _alias_format_error(self, alias):
+        if not alias:
+            return "Alias is required — it is how the key is labelled in the UI."
+        if len(alias) > MAX_ALIAS:
+            return "Alias must be %d characters or fewer." % MAX_ALIAS
+        if not ALIAS_PATTERN.match(alias):
+            return ("Alias may contain letters, numbers, hyphens and underscores, and must "
+                    "start with a letter or number.")
+        return None
+
+    def _alias_taken_error(self, alias):
+        existing = self._alias_source(alias)
+        if existing is None:
+            return None
+        return ('An entry named "%s" already exists (from %s). Aliases are never shadowed — pick '
+                "a different name or remove the existing one first."
+                % (alias, ".env.local" if existing == "file" else "this session"))
+
+    def add_wif_identity(self, alias=None, provider=None, audience=None, subject=None,
+                         region=None, build=None):
+        """A workload identity the engine signs in as - a `TSLAB_WIF_<ALIAS>`
+        line entered in the console. The engine makes a new token whenever the
+        last one is about to expire, exactly as for the line.
+
+        `build(spec)` makes the first token BEFORE anything is stored, so a
+        sign-in problem is answered now rather than on the first call. It raises
+        WifTokenUnavailable, which leaves the registry unchanged.
+        """
+        alias = _trimmed(alias)
+        error = self._alias_format_error(alias) or self._alias_taken_error(alias)
+        if error is not None:
+            return _fail(error)
+        provider = _trimmed(provider).lower()
+        if provider not in ("aws", "gcp", "azure"):
+            return _fail("Pick AWS, Google Cloud or Azure.")
+        fields = [_trimmed(audience), _trimmed(subject)]
+        if provider == "aws":
+            fields.append(_trimmed(region))
+        if any("|" in f for f in fields):
+            return _fail("A value contains |, which no audience, profile, email or app id has.")
+        spec, error = parse_spec(alias, "|".join([provider] + fields))
+        if error is not None:
+            return _fail("Check the fields: %s." % error)
+        token = build(spec) if build is not None else None
+        self._session_wif[alias] = spec
+        value = {"alias": alias, "kind": WIF_KIND, "masked": masked_for(spec, mask_secret),
+                 "source": "session", "wif": public_wif(spec)}
+        return {"ok": True, "value": value, "token": token}
 
     def _add_wif(self, alias, token):
         """A pasted token, sent exactly as pasted. Validated by shape only:
