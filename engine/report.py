@@ -15,6 +15,11 @@ Since the model matrix (2026-12-24): a run on more than one model lists them
 and adds a Model column; a run with probe rows names its marker and adds a
 third note. Same in the TypeScript, byte for byte.
 """
+import csv
+import io
+import math
+
+from .gateways import kind_of
 from .scenarios import DEFAULT_MARKER_KIND, MARKERS
 
 #: The tally keys in the order the summary line reads them. Order matters: the
@@ -89,3 +94,199 @@ def report_to_markdown(report):
             "(a 4xx that is not a guardrail block), so the guardrail was never asked."
         )
     return "\n".join(lines)
+
+
+
+
+
+# ── the POC report: the same tests on several gateways ─────────────────────
+#
+# docs/GATEWAYS.md, "POC compare". `/api/scenarios/export` with
+# `{"format": "poc"}` writes the last run as a POC report: JSON, Markdown and
+# CSV. One summary entry per column - a target and the model it ran, so
+# "gateway + credential + model" - counted as the web app's grid counts it
+# (packages/client/src/gateways.ts, summariseGatewayColumn):
+#
+#   caught           passed: the value was stopped, or the answer was right
+#   leaked           failed: the value got through, or the answer was wrong
+#   blockedBadly     a hidden-value test that failed although a guardrail
+#                    blocked it: part of the value streamed first, or the
+#                    error came back in a format the SDKs cannot read
+#   notTested        inconclusive or error: nothing could be checked
+#   providerRefused  unsupported: the provider refused the request itself
+#
+# Landmine and not-yet-implemented rows (TokenShield's known bugs and
+# unfinished features) are in none of the five. `medianMs` is over the rows
+# that were sent: a surface the gateway lacks was never timed.
+
+_POC_SUMMARY = (("Caught", "caught"), ("Leaked", "leaked"), ("Blocked badly", "blockedBadly"),
+                ("Not tested", "notTested"), ("Provider refused", "providerRefused"))
+
+
+def poc_columns(report):
+    """(target, model) for each column, target by target: each target's own
+    model in a gateway comparison, else every model the run covered."""
+    if report.get("perTargetModels"):
+        return [(t, t.get("model")) for t in report["targets"]]
+    models = report.get("models") or [report.get("model")]
+    return [(t, m) for t in report["targets"] for m in models]
+
+
+def _column_rows(report, target, model):
+    return [r for r in report["results"]
+            if r.get("targetLabel") == target["label"] and r.get("model") == model]
+
+
+def _bucket(row):
+    outcome = row.get("outcome")
+    if outcome == "pass":
+        return "caught"
+    if outcome == "fail":
+        blocked = row.get("probe") is not None and row.get("verdict") == "guardrail"
+        return "blockedBadly" if blocked else "leaked"
+    if outcome in ("inconclusive", "error"):
+        return "notTested"
+    if outcome == "unsupported":
+        return "providerRefused"
+    return None
+
+
+def _median_ms(values):
+    """Math.round of the median, as the web app's medianOf."""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    mid = len(ordered) // 2
+    median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+    return int(math.floor(median + 0.5))
+
+
+def gateway_summary(report):
+    """[{label, kind, kindLabel, model, caught, leaked, blockedBadly,
+    notTested, providerRefused, medianMs}], one per column, in column order."""
+    out = []
+    for target, model in poc_columns(report):
+        kind = kind_of({"kind": target.get("gatewayKind")})
+        entry = {"label": target["label"], "kind": kind["id"], "kindLabel": kind["label"],
+                 "model": model}
+        entry.update({field: 0 for _title, field in _POC_SUMMARY})
+        rows = _column_rows(report, target, model)
+        for row in rows:
+            bucket = _bucket(row)
+            if bucket is not None:
+                entry[bucket] += 1
+        entry["medianMs"] = _median_ms([r["totalMs"] for r in rows if not r.get("notAvailable")])
+        out.append(entry)
+    return out
+
+
+def _test_value(report):
+    """The hidden test value, when any row hid one."""
+    if not any(r.get("probe") is not None for r in report["results"]):
+        return None
+    kind = report.get("markerKind") or DEFAULT_MARKER_KIND
+    return kind, MARKERS[kind]["marker"]
+
+
+def _md_cell(value):
+    if value is None or value == "":
+        return "—"
+    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return text.replace("\r", " ").replace("\n", " ")
+
+
+def _column_title(target, model, many_models):
+    return "%s · %s" % (target["label"], model) if many_models else target["label"]
+
+
+def _cell(rows):
+    """One grid cell: the outcome, or "not available" for a surface the gateway lacks."""
+    if not rows:
+        return "—"
+    return ", ".join("not available" if r.get("notAvailable") else r["outcome"] for r in rows)
+
+
+def poc_to_markdown(report, summary):
+    """Suite, test value, date and each gateway's kind; the summary table; then
+    the grid, one row per scenario and one column per gateway."""
+    columns = poc_columns(report)
+    many_models = len({m for _t, m in columns}) > 1 and not report.get("perTargetModels")
+    value = _test_value(report)
+    lines = ["# POC report: %s" % _md_cell(report["suiteTitle"]), ""]
+    lines.append("- Suite: %s (`%s`)" % (_md_cell(report["suiteTitle"]), report["suiteId"]))
+    lines.append("- Test value: %s" % ("%s `%s`" % value if value else "none"))
+    lines.append("- Date: %s" % report["startedAt"])
+    for entry, (target, _model) in zip(summary, columns):
+        lines.append("- **%s**: %s, model `%s`, `%s`" % (
+            _md_cell(entry["label"]), entry["kindLabel"], _md_cell(entry["model"]),
+            target["baseUrl"]))
+    lines += ["", "## Summary", ""]
+    titles = ["Gateway", "Type", "Model"] + [t for t, _f in _POC_SUMMARY] + ["Median ms"]
+    lines.append("| %s |" % " | ".join(titles))
+    lines.append("|%s" % ("---|" * len(titles)))
+    for entry in summary:
+        cells = [entry["label"], entry["kindLabel"], entry["model"]]
+        cells += [entry[f] for _t, f in _POC_SUMMARY] + [entry["medianMs"]]
+        lines.append("| %s |" % " | ".join(_md_cell(c) for c in cells))
+    lines += ["", "## Per scenario", ""]
+    heads = ["Scenario"] + [_md_cell(_column_title(t, m, many_models)) for t, m in columns]
+    lines.append("| %s |" % " | ".join(heads))
+    lines.append("|%s" % ("---|" * len(heads)))
+    for scenario_id, title in _scenarios(report):
+        cells = [_md_cell(title)]
+        for target, model in columns:
+            rows = [r for r in _column_rows(report, target, model)
+                    if r["scenarioId"] == scenario_id]
+            cells.append(_cell(rows))
+        lines.append("| %s |" % " | ".join(cells))
+    lines.append("")
+    lines.append(
+        "> **Caught**: the gateway stopped the test value, or answered as a client expects. "
+        "**Leaked**: the value got through, or the answer was wrong. **Blocked badly**: blocked, "
+        "but part of the value had already streamed out, or the error was in a format the SDKs "
+        "cannot read. **Not tested**: refused before anything could be checked, or no answer; "
+        "draw no conclusion. **Provider refused**: the provider behind the gateway does not "
+        "accept that request. **Median ms**: half the tests were faster, gateway and provider "
+        "together.")
+    lines.append("")
+    lines.append(
+        "> A fair comparison turns on the same guardrails on every gateway, for every request, "
+        "and uses the same underlying model on each, named that gateway's way.")
+    return "\n".join(lines) + "\n"
+
+
+def _scenarios(report):
+    """(scenario id, title) in the order the run first reached each."""
+    seen = {}
+    for row in report["results"]:
+        seen.setdefault(row["scenarioId"], row["title"])
+    return list(seen.items())
+
+
+def _csv_text(value):
+    """A text cell a spreadsheet will not run as a formula."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+_CSV_HEADER = ("Suite", "Test value", "Date", "Scenario", "Gateway", "Type", "Model", "Outcome",
+               "HTTP", "Verdict", "Total ms", "Notes")
+
+
+def poc_to_csv(report):
+    """One row per scenario and gateway, in run order."""
+    value = _test_value(report)
+    test_value = "%s %s" % value if value else "none"
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(_CSV_HEADER)
+    for row in report["results"]:
+        kind = kind_of({"kind": row.get("gatewayKind")})
+        writer.writerow([_csv_text(v) for v in (
+            report["suiteTitle"], test_value, report["startedAt"], row["title"],
+            row["targetLabel"], kind["label"], row.get("model") or "",
+            "not available" if row.get("notAvailable") else row["outcome"],
+            "" if row.get("status") is None else row["status"], row["verdict"],
+            "" if row.get("notAvailable") else row["totalMs"], "; ".join(row["failures"]))])
+    return buffer.getvalue()

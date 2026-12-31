@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 
 from .client import extract_models
+from .gateways import is_tokenshield
 from .mcp import read_mcp_servers, tally_policies, with_wire_names
 from .surfaces import surface_by_id
 from .transport import round2
@@ -74,12 +75,114 @@ def _health_detail(exchange):
             "detail": "/health answered %s" % status, "exchange": exchange}
 
 
+def _started_at():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
+        "%03dZ" % (datetime.now(timezone.utc).microsecond // 1000)
+    )
+
+
+#: TokenShield-only checks, listed for another gateway as "not checked".
+_TOKENSHIELD_ONLY = (
+    ("probe", "Connectivity probe (HEAD /)",
+     "it is the startup probe Claude clients send to TokenShield"),
+    ("metrics", "Gateway metrics", "the metrics page is TokenShield's own"),
+    ("mcp", "MCP servers and tools for this key", "the lab tests TokenShield's MCP endpoints only"),
+)
+
+
+def _run_other_kind(client, has_key, timeout, kind):
+    """Preflight for a gateway that is not TokenShield: one GET of the kind's
+    models path answers reachable, key accepted and models listed. Free, like
+    the rest of preflight: no provider is called."""
+    started_at = _started_at()
+    t0 = time.perf_counter()
+    label = kind["label"]
+    exchanges, seeds, models = [], [], []
+
+    if has_key:
+        listing = client.list_models(timeout)
+    else:
+        # No key to present: still worth knowing whether anything answers.
+        listing = client.transport.send("models", "GET", "/v1/models", auth="none",
+                                        timeout_ms=timeout)
+    exchanges.append(listing)
+    status = (listing.get("response") or {}).get("status")
+    path = listing["request"]["path"]
+
+    if listing.get("transportError") is not None:
+        seeds.append({"id": "reachable", "label": "Gateway reachable", "status": "fail",
+                      "detail": listing["transportError"], "exchange": listing})
+        seeds.append(_skip("auth", "Key accepted", "%s did not answer" % label))
+        seeds.append(_skip("catalog", "Models available to this key", "%s did not answer" % label))
+    else:
+        seeds.append({"id": "reachable", "label": "Gateway reachable", "status": "pass",
+                      "detail": "%s answered %s on %s in %sms"
+                                % (label, status, path, listing["timings"]["totalMs"]),
+                      "exchange": listing})
+        if not has_key:
+            seeds.append({"id": "auth", "label": "Key accepted", "status": "skip",
+                          "detail": "Skipped — no key selected. Pick one to test authentication."})
+            seeds.append(_skip("catalog", "Models available to this key", _NO_KEY))
+        else:
+            ok = listing["verdict"]["kind"] == "ok"
+            models = extract_models((listing.get("response") or {}).get("body")) if ok else []
+            seeds.append({
+                "id": "auth", "label": "Key accepted", "status": "pass" if ok else "fail",
+                "detail": "%s accepted the key on %s via %s" % (label, path, listing["authScheme"])
+                          if ok else "%s: %s" % (listing["verdict"]["kind"],
+                                                 listing["verdict"]["detail"]),
+                "exchange": listing,
+            })
+            catalog = {
+                "id": "catalog", "label": "Models available to this key",
+                "status": "skip" if not ok else ("pass" if models else "warn"),
+                "detail": "Skipped — the key was not accepted" if not ok else (
+                    "%d model%s listed on %s" % (len(models), "" if len(models) == 1 else "s",
+                                                 path)
+                    if models else "%s answered %s with no models in the OpenAI list shape"
+                                   % (path, status)),
+            }
+            if ok:
+                catalog["exchange"] = listing
+            seeds.append(catalog)
+
+    for check_id, check_label, why in _TOKENSHIELD_ONLY:
+        seeds.append({"id": check_id, "label": check_label, "status": "skip",
+                      "detail": "Not checked for %s — %s." % (label, why)})
+
+    result = _result(client, has_key, started_at, t0, seeds, exchanges, models)
+    result["gatewayKind"] = kind["id"]
+    result["exchanges"] = exchanges
+    return result
+
+
+def _result(client, has_key, started_at, t0, seeds, exchanges, models):
+    """The response's common part, in the order the UI has always received it."""
+    checks = [_to_check(s) for s in seeds]
+    return {
+        "profile": client.transport.profile,
+        "keyAlias": client.transport.key_alias if has_key else None,
+        "authScheme": next((e["authScheme"] for e in exchanges if e.get("keyAlias") is not None),
+                           "none"),
+        "startedAt": started_at,
+        "durationMs": round2((time.perf_counter() - t0) * 1000.0),
+        # `ok` tolerates a warn: a warn means "worth knowing", a fail means
+        # "this will not work". Collapsing them would make preflight red for
+        # things that are merely notable.
+        "ok": all(c["status"] != "fail" for c in checks),
+        "checks": checks,
+        "models": models,
+    }
+
+
 def run_preflight(client, has_key, timeout_ms=None):
     """Run the checks and return the response the UI renders."""
     timeout = timeout_ms if timeout_ms is not None else PREFLIGHT_TIMEOUT_MS
-    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
-        "%03dZ" % (datetime.now(timezone.utc).microsecond // 1000)
-    )
+    # A fake or older transport has no kind: TokenShield, as before.
+    kind = getattr(client.transport, "kind", None)
+    if not is_tokenshield(kind):
+        return _run_other_kind(client, has_key, timeout, kind)
+    started_at = _started_at()
     t0 = time.perf_counter()
 
     exchanges = []
@@ -240,21 +343,7 @@ def run_preflight(client, has_key, timeout_ms=None):
                     "status": status, "detail": detail, "exchange": mcp_exchange,
                 })
 
-    checks = [_to_check(s) for s in seeds]
-    result = {
-        "profile": client.transport.profile,
-        "keyAlias": client.transport.key_alias if has_key else None,
-        "authScheme": next((e["authScheme"] for e in exchanges if e.get("keyAlias") is not None),
-                           "none"),
-        "startedAt": started_at,
-        "durationMs": round2((time.perf_counter() - t0) * 1000.0),
-        # `ok` tolerates a warn: a warn means "worth knowing", a fail means
-        # "this will not work". Collapsing them would make preflight red for
-        # things that are merely notable.
-        "ok": all(c["status"] != "fail" for c in checks),
-        "checks": checks,
-        "models": models,
-    }
+    result = _result(client, has_key, started_at, t0, seeds, exchanges, models)
     if metrics is not None:
         result["metrics"] = metrics
     if mcp is not None:

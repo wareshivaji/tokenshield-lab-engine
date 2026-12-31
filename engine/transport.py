@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .classify import classify
+from .gateways import gateway_facts, is_tokenshield, kind_of, plan_request, stream_fact_body
 from .redact import redact_body, redact_headers, scrub_text
 from .signal import parse_gateway_signal
 from .sse import SSEParser
@@ -32,7 +33,14 @@ from .wif import API_KEY_CREDENTIAL
 
 #: How the credential is presented. `none` means none was carried, which is a
 #: different thing from "the key was empty" and is recorded as such.
-VALID_SCHEMES = ("bearer", "x-api-key", "x-management-key", "x-admin-key", "none")
+#: `x-portkey-api-key` and `x-bf-vk` are other gateways' key headers (Portkey,
+#: Bifrost's virtual key), for profiles of those kinds.
+VALID_SCHEMES = ("bearer", "x-api-key", "x-management-key", "x-admin-key", "none",
+                 "x-portkey-api-key", "x-bf-vk")
+
+#: Schemes sent as `<header>: <secret>`.
+_HEADER_SCHEMES = ("x-api-key", "x-management-key", "x-admin-key", "x-portkey-api-key",
+                   "x-bf-vk")
 
 #: How the request was constructed, NOT whether it was streamed. The three
 #: values distinguish a request this lab built from one a vendor SDK built, which
@@ -83,12 +91,6 @@ def _new_id():
     return str(uuid.uuid4())
 
 
-def _join_url(base_url, path):
-    base = base_url.rstrip("/")
-    suffix = path if path.startswith("/") else "/" + path
-    return base + suffix
-
-
 def _path_of(url):
     try:
         return urlsplit(url).path or "/"
@@ -110,7 +112,7 @@ def _auth_header_for(scheme, secret):
         return {}
     if scheme == "bearer":
         return {"Authorization": "Bearer " + secret}
-    if scheme in ("x-api-key", "x-management-key", "x-admin-key"):
+    if scheme in _HEADER_SCHEMES:
         return {scheme: secret}
     return {}
 
@@ -124,7 +126,7 @@ def _scheme_from_headers(headers):
     lower = {k.lower(): v for k, v in headers.items()}
     if lower.get("authorization"):
         return "bearer"
-    for name in ("x-api-key", "x-management-key", "x-admin-key"):
+    for name in _HEADER_SCHEMES:
         if lower.get(name):
             return name
     return "none"
@@ -182,16 +184,46 @@ class Transport:
     """Sends and records. One instance per resolved target."""
 
     def __init__(self, profile, key_alias=None, secret=None, scheme="bearer", timeout_ms=60000,
-                 credential=None):
+                 credential=None, profile_headers=None):
         self.profile = profile
         self.key_alias = key_alias
         self.secret = secret
-        self.scheme = scheme if scheme in VALID_SCHEMES else "bearer"
+        #: The gateway kind (engine/gateways.py), from the profile: TokenShield
+        #: when it names none, and then nothing below behaves differently.
+        self.kind = kind_of(profile)
+        # None means the request named no scheme, and the request plan picks the
+        # kind's key header for each surface: Bearer on TokenShield, as always.
+        self.scheme = scheme if scheme is None or scheme in VALID_SCHEMES else "bearer"
+        #: The profile's non-secret extra headers, sent on every call. Headers
+        #: the caller passes win over these.
+        self.profile_headers = dict(profile_headers or {})
         self.timeout_ms = timeout_ms
         #: What `secret` is (contract C2). None means an API key. For a workload
         #: identity alias, `secret` is the token the engine built and this says
         #: which cloud built it. Recorded only; it changes nothing on the wire.
         self.credential = credential
+
+    def _plan(self, surface_id, path, auth, headers, session_id):
+        """The request plan (engine/gateways.py) for one call: URL, scheme and
+        extra headers. `auth="none"` sends no credential; an explicit `auth`
+        overrides the transport's scheme for this call."""
+        scheme = "none" if auth == "none" else (auth or self.scheme)
+        return plan_request(self.profile, surface_id, path, scheme=scheme,
+                            profile_headers=self.profile_headers, session_id=session_id,
+                            headers=headers)
+
+    def _stamp_kind(self, out, headers, body):
+        """Another kind's exchange names it on the verdict and carries its
+        gateway facts. A TokenShield exchange is left exactly as it was."""
+        if is_tokenshield(self.kind):
+            return out
+        out["verdict"]["gatewayKind"] = self.kind["id"]
+        out["gatewayFacts"] = gateway_facts(self.kind, headers or {}, body)
+        return out
+
+    def _classify(self, status, headers, body, transport_error=None):
+        return classify(status, headers, body, transport_error=transport_error,
+                        kind=self.kind["id"])
 
     def _stamp_credential(self, base, credential_sent, per_call_secret=None):
         """Add the exchange's `credential` block - only when one was presented,
@@ -207,7 +239,7 @@ class Transport:
                               else dict(self.credential))
         return base
 
-    def call(self, surface, body=None, mode="raw", headers=None):
+    def call(self, surface, body=None, mode="raw", headers=None, session_id=None):
         """Send one request to a surface SPEC and return the Exchange.
 
         A thin wrapper over `send`, which is the primitive. The two exist
@@ -217,15 +249,17 @@ class Transport:
         """
         return self.send(
             surface["id"], surface["method"], surface["path"], body=body, mode=mode,
-            headers=headers,
+            headers=headers, session_id=session_id,
         )
 
     def send(self, surface_id, method, path, body=None, accept="application/json",
-             mode="raw", timeout_ms=None, auth=None, secret=None, headers=None):
+             mode="raw", timeout_ms=None, auth=None, secret=None, headers=None,
+             session_id=None):
         """Send one request and return the Exchange.
 
         `headers` are extra request headers - not credentials, which come from
-        the scheme - recorded like the rest.
+        the scheme - recorded like the rest. `session_id`, already checked, goes
+        in the gateway kind's session header (X-Session-Id on TokenShield).
 
         `auth="none"` sends no credential regardless of how this transport was
         configured. The unauthenticated probes - /health, HEAD /, metrics - run
@@ -233,13 +267,14 @@ class Transport:
         them would both be wrong and make the exchange log claim a credential
         was used where none was.
         """
-        scheme = "none" if auth == "none" else (auth or self.scheme)
+        plan = self._plan(surface_id, path, auth, headers, session_id)
+        scheme = plan.scheme
         # A per-call secret, for the one call that presents a DIFFERENT credential
         # from the transport's own: minting needs the management key while the
         # target still carries the api key. Passing it here rather than building a
         # second transport keeps the exchange attributed to the same target.
         effective_secret = self.secret if secret is None else secret
-        url = _join_url(self.profile["baseUrl"], path)
+        url = plan.url
 
         body_text = None
         if body is not None and method != "GET":
@@ -248,7 +283,7 @@ class Transport:
         outgoing = {"Accept": accept, "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
-        outgoing.update(_surface_headers(surface_id, headers))
+        outgoing.update(_surface_headers(surface_id, plan.headers))
         outgoing.update(_auth_header_for(scheme, effective_secret))
 
         # A credential was only actually presented if a scheme carried it. The
@@ -324,7 +359,7 @@ class Transport:
                 response["bodyText"] = text
 
             gateway = parse_gateway_signal(headers)
-            verdict = classify(res.status_code, headers, parsed)
+            verdict = self._classify(res.status_code, headers, parsed)
 
             timings = {
                 "startedAt": started_at,
@@ -337,7 +372,7 @@ class Transport:
             out = dict(base)
             out.update({"response": response, "timings": timings, "gateway": gateway,
                         "verdict": verdict})
-            return out
+            return self._stamp_kind(out, headers, parsed)
 
         except requests.exceptions.RequestException as error:
             total_ms = (time.perf_counter() - t0) * 1000.0
@@ -350,17 +385,18 @@ class Transport:
                 {
                     "timings": {"startedAt": started_at, "ttfbMs": 0, "totalMs": round2(total_ms)},
                     "gateway": {},
-                    "verdict": classify(0, {}, None, transport_error=message),
+                    "verdict": self._classify(0, {}, None, transport_error=message),
                     "transportError": message,
                 }
             )
-            return out
+            return self._stamp_kind(out, {}, None)
 
 
     # ── streaming ─────────────────────────────────────────────────────────
 
     def stream(self, surface_id, method, path, body=None, mode="raw",
-               timeout_ms=None, auth=None, on_chunk=None, should_stop=None, headers=None):
+               timeout_ms=None, auth=None, on_chunk=None, should_stop=None, headers=None,
+               session_id=None):
         """Send one request and read the answer as a stream.
 
         `on_chunk` is called for every frame as it arrives, which is what lets
@@ -369,9 +405,10 @@ class Transport:
         its request, and that has to propagate upstream or the gateway keeps
         generating tokens nobody is reading.
         """
-        scheme = "none" if auth == "none" else self.scheme
+        plan = self._plan(surface_id, path, auth, headers, session_id)
+        scheme = plan.scheme
         effective_secret = self.secret
-        url = _join_url(self.profile["baseUrl"], path)
+        url = plan.url
         effective_timeout = timeout_ms if timeout_ms is not None else self.timeout_ms
 
         body_text = None
@@ -381,7 +418,7 @@ class Transport:
         outgoing = {"Accept": "text/event-stream", "User-Agent": _LAB_USER_AGENT}
         if body_text is not None:
             outgoing["Content-Type"] = "application/json"
-        outgoing.update(_surface_headers(surface_id, headers))
+        outgoing.update(_surface_headers(surface_id, plan.headers))
         outgoing.update(_auth_header_for(scheme, effective_secret))
 
         credential_sent = scheme != "none" and bool(effective_secret)
@@ -460,8 +497,8 @@ class Transport:
                     timings["guardrailMs"] = gateway["guardrailMs"]
                 out = dict(base)
                 out.update({"response": response, "timings": timings, "gateway": gateway,
-                            "verdict": classify(res.status_code, headers, parsed)})
-                return out
+                            "verdict": self._classify(res.status_code, headers, parsed)})
+                return self._stamp_kind(out, headers, parsed)
 
             parser = SSEParser()
 
@@ -498,9 +535,9 @@ class Transport:
                 # `body` is undefined on the streaming path: the answer is the
                 # frames, and classifying against a body that does not exist
                 # would report `none` for an envelope nobody sent.
-                "verdict": classify(res.status_code, headers, None),
+                "verdict": self._classify(res.status_code, headers, None),
             })
-            return out
+            return self._stamp_kind(out, headers, stream_fact_body(self.kind, chunks))
 
         except (_ClientStop, requests.exceptions.RequestException) as error:
             total_ms = (time.perf_counter() - t0) * 1000.0
@@ -522,7 +559,7 @@ class Transport:
             out.update({
                 "timings": {"startedAt": started_at, "ttfbMs": 0, "totalMs": round2(total_ms)},
                 "gateway": captured_gateway,
-                "verdict": classify(0, {}, None, transport_error=message),
+                "verdict": self._classify(0, {}, None, transport_error=message),
                 "transportError": message,
             })
-            return out
+            return self._stamp_kind(out, captured_headers, stream_fact_body(self.kind, chunks))

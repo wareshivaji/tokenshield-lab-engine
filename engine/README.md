@@ -31,15 +31,15 @@ inventing a verdict — see below.
 
 ## What is here
 
-32 endpoints, in six groups.
+34 endpoints, in six groups.
 
 | Group | Endpoints |
 |---|---|
-| **state** | `/api/health`, `/api/config`, `/api/runs` (+ `/{id}`, DELETE) |
+| **state** | `/api/health`, `/api/config`, `/api/gateway-kinds`, `/api/runs` (+ `/{id}`, DELETE) |
 | **sending** | `/api/exchange`, `/api/models`, `/api/preflight`, `/api/stream` |
 | **MCP** | `/api/mcp/{browse,test,call,aggregate}`, and the lab's own mock server at `/mock-mcp` with `/api/mock-mcp/{requests,mode,reset}` |
 | **suites** | `/api/prompts/{cases,run}`, `/api/scenarios/{suites,run,export}`, `/api/tools/loop` |
-| **governance** | `/api/keys/mint`, `/api/governance/{burst,probe-models}`, `/api/targets/{profiles,keys}` (+ DELETE) |
+| **governance** | `/api/keys/mint`, `/api/governance/{burst,probe-models}`, `/api/targets/{profiles,keys,wif}` (+ DELETE) |
 | **SDK compare** | `/api/compare` — the only one that is not pure Python |
 | **usage** | `/api/usage/lookup` — did the gateway write this exchange's OTEL usage row? Read-only |
 
@@ -114,6 +114,52 @@ tenant + app id), an active mapping from the identity to an active API key, and
 that key's owner active. The gateway names no auth method in its headers; the
 usage row's `tokenshield.auth.method = workload_identity` is the proof.
 
+## Other gateways
+
+The lab also tests LiteLLM Proxy, OpenRouter, TrueFoundry, Bifrost, Portkey and
+any OpenAI-compatible gateway, so a proof of concept can run the same tests on
+each. The design and the engine-web contract are `docs/GATEWAYS.md` in the
+client-sdk repo.
+
+`engine/gateways.py` holds every gateway fact and nothing else does: the catalog
+served at `GET /api/gateway-kinds`, the block and budget shapes `classify()`
+reads (`VERDICT_RULES`), and `plan_request()`, the one resolver that turns a
+profile and a surface into the URL, the key header, the extra headers and the
+SDK base URL. The transport, every endpoint and every client runner use it.
+Anything the docs did not show is marked UNCONFIRMED there.
+
+- **A gateway gets a kind.** `TSLAB_PROFILE_<ID>=Label|https://host|litellm`
+  (no third part means `tokenshield`, so every old line works as before), with
+  optional non-secret headers `TSLAB_HEADERS_<ID>=Name: value; Name2: value`, or
+  `kind` and `headers` on `POST /api/targets/profiles`. `/api/config` shows
+  `kind` and `headerNames`, never header values.
+- **Sending.** The kind's path for each surface, its key header (Bearer,
+  `x-api-key` on Messages, `x-portkey-api-key`, `x-bf-vk`) unless the request
+  names a `scheme`, the profile's headers (the caller's win), and a Playground
+  `sessionId` in the kind's session header. A surface the kind lacks answers 400
+  `{"error": "<a sentence saying what to do instead>", "code": "not_available_for_gateway"}`
+  before anything is sent.
+- **Verdicts.** `classify(..., kind=)` knows each kind's guardrail and budget
+  shapes. The verdict names `gatewayKind`, and the exchange carries
+  `gatewayFacts`: the kind's response headers, plus OpenRouter's `usage.cost`.
+- **TokenShield only.** Workload identity, the usage check, metrics, MCP,
+  minting and model probing. Preflight on another kind checks reachable, key
+  accepted and models listed on its models path, and lists the rest as "not
+  checked".
+- **Send with.** `/api/exchange` takes `client` (`raw`, `openai-python`,
+  `openai-node`, `anthropic-python`, `anthropic-node`) and runs SDK compare's
+  runner for it. Every runner gets the plan's SDK base URL and default headers;
+  the Node probe job carries them as `sdkBaseUrl` and `headers`, beside the
+  unchanged `baseUrl`.
+- **POC runs.** In `/api/scenarios/run` each target may carry its own `model`;
+  rows carry `gatewayKind`, and a scenario on a surface the gateway lacks is a
+  `notAvailable` row. `/api/scenarios/export` with `{"format": "poc"}` writes
+  the last run as a POC report (JSON, Markdown, CSV) and answers its
+  per-gateway `summary`; with no body it exports exactly as before.
+
+With kind `tokenshield` nothing changes: the same requests, headers, verdicts
+and pages as before.
+
 ## The usage check
 
 `POST /api/usage/lookup {"exchangeId"}` looks the exchange up in ClickHouse's
@@ -135,7 +181,7 @@ just `usageLookup: true/false`.
 ## The gates
 
 ```bash
-python -m pytest engine/ litellm_reference_test.py -q     # 170 tests
+py -3 -m pytest engine/tests -q     # 745 tests
 ```
 
 and in the client-sdk repo, with this engine running:

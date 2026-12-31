@@ -7,7 +7,8 @@ subprocess is needed, because these SDKs are Python packages.
 ## Contract
 
     run_sdk(sdk, surface_id, base_url, secret, scheme, body,
-            stream=False, timeout_ms=60000, max_retries=None) -> outcome
+            stream=False, timeout_ms=60000, max_retries=None,
+            headers=None, sdk_base_url=None) -> outcome
     sdk_versions() -> {"openai-python": "2.30.0", "anthropic-python": "2.25.0"}
                       (None for a package that is not installed)
 
@@ -15,6 +16,16 @@ subprocess is needed, because these SDKs are Python packages.
 "anthropic-python" ("messages"). `scheme` is "bearer", "x-api-key" or "none".
 `max_retries=None` keeps the SDK's own default (2 for both), which is what
 customers get. `base_url` is the gateway origin, without /v1.
+
+`sdk_base_url`, when given, is the exact base the client is built with, from
+the gateway kind's paths (engine/gateways.py): https://gw/v1 for OpenAI on
+most gateways, the bare origin on TrueFoundry, https://gw/anthropic for
+Bifrost's Anthropic drop-in. Without it the base is built as before: base +
+/v1 for openai, the base alone for anthropic. `headers` are default headers
+added to the client (a gateway's key header when it is not Bearer or
+x-api-key, a profile's extra headers, a session id); the credential headers
+below still win, and these names are left out of `sdkHeaders`, since the SDK
+did not add them.
 
 The outcome has the shape the Node probe prints, so it goes straight into
 `outcome_from_probe(outcome, profile, key_alias, secret)`, and each attempt
@@ -86,7 +97,7 @@ import json
 import time
 from importlib import metadata
 
-from .probe import ProbeUnavailable
+from .probe import ProbeUnavailable, check_headers
 from .redact import redact_headers, scrub_text
 from .transport import _now_iso, _try_parse_json, round2
 
@@ -120,6 +131,11 @@ class SdkUnavailable(ProbeUnavailable):
         super().__init__(message or "The %s Python package is not installed. "
                          "Install it with: py -3 -m pip install %s" % (package, package))
         self.package = package
+
+
+def ours(headers):
+    """The lowercased names of the default headers the lab added."""
+    return {str(name).lower() for name in (headers or {})}
 
 
 def sdk_versions():
@@ -242,9 +258,12 @@ def _async_recording_transport(http, inner, mode, surface_id, timeout_ms, attemp
     return AsyncRecording()
 
 
-def _client(sdk_module, package, base_url, key, scheme, timeout_ms, max_retries, transport):
+def _client(sdk_module, package, base_url, key, scheme, timeout_ms, max_retries, transport,
+            extra_headers=None, sdk_base_url=None):
     base = base_url.rstrip("/")
-    if package == "openai":
+    if sdk_base_url:
+        base = sdk_base_url.rstrip("/")
+    elif package == "openai":
         # The OpenAI SDK appends paths to a base that already ends /v1; the
         # Anthropic SDK adds /v1 itself.
         base += "/v1"
@@ -259,6 +278,9 @@ def _client(sdk_module, package, base_url, key, scheme, timeout_ms, max_retries,
         headers = {"Authorization": sdk_module.Omit()}
         if scheme == "x-api-key":
             headers["x-api-key"] = key
+    if extra_headers:
+        # Under the credential headers, which win.
+        headers = dict(extra_headers, **headers)
 
     options.update(base_url=base, default_headers=headers, timeout=timeout_ms / 1000.0,
                    http_client=sdk_module.DefaultHttpxClient(transport=transport))
@@ -333,7 +355,8 @@ def _failure(error, secret):
 
 
 def run_sdk(sdk, surface_id, base_url, secret, scheme, body,
-            stream=False, timeout_ms=60000, max_retries=None, transport=None):
+            stream=False, timeout_ms=60000, max_retries=None, transport=None,
+            headers=None, sdk_base_url=None):
     """Run one call through the official Python SDK. See the module docstring.
 
     `transport` is the HTTP transport under the recorder, for tests: an
@@ -348,6 +371,7 @@ def run_sdk(sdk, surface_id, base_url, secret, scheme, body,
         raise ValueError("scheme must be one of: %s" % ", ".join(SCHEMES))
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object for the Python SDKs")
+    check_headers(headers)
 
     try:
         sdk_module = importlib.import_module(package)
@@ -359,7 +383,8 @@ def run_sdk(sdk, surface_id, base_url, secret, scheme, body,
     recorder = _recording_transport(http, transport or http.HTTPTransport(), sdk, surface_id,
                                     timeout_ms, attempts, sdk_headers)
     client = _client(sdk_module, package, base_url, secret or MISSING_KEY, scheme,
-                     timeout_ms, max_retries, recorder)
+                     timeout_ms, max_retries, recorder, extra_headers=headers,
+                     sdk_base_url=sdk_base_url)
     outcome = {"mode": sdk}
     try:
         method = _method(client, surface_id)
@@ -377,5 +402,5 @@ def run_sdk(sdk, surface_id, base_url, secret, scheme, body,
     finally:
         client.close()
     outcome["attempts"] = attempts
-    outcome["sdkHeaders"] = sorted(sdk_headers)
+    outcome["sdkHeaders"] = sorted(sdk_headers - ours(headers))
     return outcome

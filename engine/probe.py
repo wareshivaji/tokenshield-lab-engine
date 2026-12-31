@@ -44,6 +44,7 @@ import subprocess
 import sys
 
 from .classify import classify
+from .gateways import gateway_facts, kind_by_id
 from .redact import redact_body, scrub_text
 from .signal import parse_gateway_signal
 from .transport import _new_id, _path_of, _try_parse_json, round2
@@ -74,6 +75,18 @@ def probe_command():
             os.path.normpath(os.environ.get("TSLAB_PROBE_JS") or DEFAULT_PROBE)]
 
 
+def check_headers(headers):
+    """ValueError for default headers that are not an object of one-line text
+    values: refused before any client runs (docs/GATEWAYS.md, "Send with")."""
+    if headers is not None and not isinstance(headers, dict):
+        raise ValueError("headers must be an object of header name to text value")
+    for name, value in (headers or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str) or not name:
+            raise ValueError("headers must be an object of header name to text value")
+        if any(c in name + value for c in "\r\n"):
+            raise ValueError('header "%s" has a line break in it' % name)
+
+
 class ProbeUnavailable(Exception):
     """The probe could not be run at all.
 
@@ -85,8 +98,18 @@ class ProbeUnavailable(Exception):
 
 
 def run_probe(mode, surface_id, body, base_url, secret,
-              max_retries=0, timeout_ms=60000):
-    """Run one SDK call in the Node probe and return its raw outcome dict."""
+              max_retries=0, timeout_ms=60000, headers=None, sdk_base_url=None):
+    """Run one SDK call in the Node probe and return its raw outcome dict.
+
+    `baseUrl` stays the profile's base. `sdkBaseUrl` is the exact base the SDK
+    client is built with, from the gateway kind's paths (the request plan in
+    engine/gateways.py): it reaches gateways the probe's own rule - base + /v1
+    for OpenAI, the base for Anthropic - cannot, such as TrueFoundry, whose
+    OpenAI paths have no /v1. `headers` are the client's default headers (a
+    gateway's key header when it is not Bearer or x-api-key, a profile's extra
+    headers, a session id); {} when there are none.
+    """
+    check_headers(headers)
     job = {
         "mode": mode,
         "surfaceId": surface_id,
@@ -95,7 +118,10 @@ def run_probe(mode, surface_id, body, base_url, secret,
         "body": body,
         "maxRetries": max_retries,
         "timeoutMs": timeout_ms,
+        "headers": dict(headers or {}),
     }
+    if sdk_base_url:
+        job["sdkBaseUrl"] = sdk_base_url
     cmd = probe_command()
 
     try:
@@ -150,16 +176,34 @@ def _scheme_sent(headers):
     names = {str(k).lower() for k in (headers or {})}
     if "authorization" in names:
         return "bearer"
-    if "x-api-key" in names:
-        return "x-api-key"
+    for name in ("x-api-key", "x-portkey-api-key", "x-bf-vk"):
+        if name in names:
+            return name
     return "none"
 
 
-def exchange_from_attempt(attempt, profile, key_alias, secret):
+def _scrub_headers(headers, secret):
+    """The literal secret, should any header still hold it, masked.
+
+    A backstop for key headers a runner may not know yet (a gateway's own, such
+    as x-portkey-api-key): a value the runner already masked does not hold the
+    secret, so every header it masked is passed through unchanged.
+    """
+    if not secret:
+        return headers
+    return {name: scrub_text(value, [secret]) if isinstance(value, str) and secret in value
+            else value for name, value in headers.items()}
+
+
+def exchange_from_attempt(attempt, profile, key_alias, secret, kind=None):
     """Build one Exchange from one ProbeAttempt.
 
     Everything DERIVED happens here, which is the whole point of the split.
     The attempt carries only what could not be recomputed afterwards.
+
+    `kind` is the gateway kind id for a profile that is not TokenShield: the
+    verdict then reads that gateway's shapes and names it, and the exchange
+    carries its `gatewayFacts`. None leaves everything exactly as before.
     """
     url = attempt.get("url") or ""
     body = attempt.get("body")
@@ -171,7 +215,7 @@ def exchange_from_attempt(attempt, profile, key_alias, secret):
         # Already masked by the probe. Passed through rather than re-masked:
         # masking a masked value is harmless, but it would hide the fact that
         # the probe is the thing responsible for it.
-        "headers": attempt.get("requestHeaders") or {},
+        "headers": _scrub_headers(attempt.get("requestHeaders") or {}, secret),
     }
     if body is not None:
         recorded_request["body"] = redact_body(body)
@@ -222,14 +266,24 @@ def exchange_from_attempt(attempt, profile, key_alias, secret):
         "totalMs": round2(attempt.get("totalMs") or 0),
     }
 
+    gateway_kind = kind_by_id(kind) if kind not in (None, "tokenshield") else None
+
+    def judged(status, headers, parsed, transport_error=None):
+        return classify(status, headers, parsed, transport_error=transport_error, kind=kind)
+
+    def stamped(record, headers, parsed):
+        if gateway_kind is not None:
+            record["gatewayFacts"] = gateway_facts(gateway_kind, headers, parsed)
+        return record
+
     if attempt.get("transportError") is not None:
         out.update({
             "timings": timings,
             "gateway": {},
-            "verdict": classify(0, {}, None, transport_error=attempt["transportError"]),
+            "verdict": judged(0, {}, None, transport_error=attempt["transportError"]),
             "transportError": attempt["transportError"],
         })
-        return out
+        return stamped(out, {}, None)
 
     headers = {k.lower(): v for k, v in (attempt.get("responseHeaders") or {}).items()}
     raw_text = attempt.get("responseBodyText") or ""
@@ -254,19 +308,19 @@ def exchange_from_attempt(attempt, profile, key_alias, secret):
         "response": response,
         "timings": timings,
         "gateway": gateway,
-        "verdict": classify(response["status"], headers, parsed),
+        "verdict": judged(response["status"], headers, parsed),
     })
-    return out
+    return stamped(out, headers, parsed)
 
 
-def outcome_from_probe(raw, profile, key_alias, secret):
+def outcome_from_probe(raw, profile, key_alias, secret, kind=None):
     """Turn a ProbeOutcome into the wire shape the UI already renders.
 
     The `SdkOutcome` type in packages/client is that contract and the web reads
     it directly, so this must not drift from it: `mode`, `ok`, optional `result`
     and `failure`, `attempts` as full Exchanges, `sdkHeaders`.
     """
-    attempts = [exchange_from_attempt(a, profile, key_alias, secret)
+    attempts = [exchange_from_attempt(a, profile, key_alias, secret, kind=kind)
                 for a in (raw.get("attempts") or [])]
     out = {"mode": raw.get("mode"), "ok": bool(raw.get("ok"))}
     if "result" in raw and raw["result"] is not None:

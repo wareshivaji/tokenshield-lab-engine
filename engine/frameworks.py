@@ -13,7 +13,8 @@ package, and records every HTTP attempt the way engine/pysdk.py does.
                           every other mode: ("chat.completions",)}
 
     run_framework(mode, surface_id, base_url, secret, body,
-                  timeout_ms=60000, max_retries=None) -> outcome
+                  timeout_ms=60000, max_retries=None,
+                  headers=None, sdk_base_url=None) -> outcome
     framework_versions() -> {mode: installed version, or None}
 
 The outcome has exactly the shape `pysdk.run_sdk` returns (mode, ok, result?,
@@ -22,6 +23,16 @@ Each attempt's `mode` is the mode id. `base_url` is the gateway origin without
 /v1. Every client sends the key as `Authorization: Bearer`, as the samples do;
 with no secret, "missing-key" is sent. `max_retries=None` keeps each
 framework's own default.
+
+`sdk_base_url`, when given, replaces `<base_url>/v1` as the OpenAI base every
+client is pointed at (a gateway kind's chat path minus /chat/completions, see
+engine/gateways.py). `headers` are default headers each client adds to every
+request (a gateway's key header, a profile's extra headers, a session id),
+passed the framework's own way: `default_headers` on ChatOpenAI, OpenAILike
+and the OpenAI clients litellm and the Agents SDK use, `client_params` on
+CrewAI (not verified: CrewAI cannot be installed on Python 3.14), and the
+request headers for requests. With none, nothing extra is passed, so the call
+is exactly as before. Their names are left out of `sdkHeaders`.
 
 `result` is what the framework returned, as JSON; for a stream, the list of
 chunks it yielded (kept next to `failure` when the stream breaks part way).
@@ -87,9 +98,10 @@ import sys
 import time
 from importlib import metadata
 
+from .probe import check_headers
 from .pysdk import (
     MISSING_KEY, OUR_HEADERS, SdkUnavailable, _async_recording_transport, _call_kwargs,
-    _failure, _ms_since, _recording_transport, _scrub)
+    _failure, _ms_since, _recording_transport, _scrub, ours)
 from .redact import redact_headers
 from .transport import _now_iso, _try_parse_json, round2
 
@@ -162,10 +174,14 @@ class _Call:
     """One run: its inputs, and where its attempts are recorded."""
 
     def __init__(self, mode, surface_id, base_url, secret, body, timeout_ms,
-                 max_retries, transport):
+                 max_retries, transport, headers=None, sdk_base_url=None):
         self.mode = mode
         self.surface_id = surface_id
-        self.v1 = base_url.rstrip("/") + "/v1"
+        self.v1 = sdk_base_url.rstrip("/") if sdk_base_url else base_url.rstrip("/") + "/v1"
+        #: Default headers, or {} - and then no framework is given any.
+        self.headers = dict(headers or {})
+        #: `default_headers=...` for a client, only when there are some.
+        self.header_options = {"default_headers": self.headers} if self.headers else {}
         self.key = secret or MISSING_KEY
         self.body = body
         self.model = body.get("model")
@@ -203,7 +219,8 @@ class _Call:
 def _chat_openai(call, modules):
     return modules["langchain_openai"].ChatOpenAI(
         model=call.model, base_url=call.v1, api_key=call.key, timeout=call.timeout,
-        http_client=call.http_client(), extra_body=call.extra or None, **call.retries)
+        http_client=call.http_client(), extra_body=call.extra or None, **call.retries,
+        **call.header_options)
 
 
 def _langchain(call, modules):
@@ -232,7 +249,7 @@ def _llamaindex(call, modules):
     llm = modules["llama_index.llms.openai_like"].OpenAILike(
         model=call.model, api_base=call.v1, api_key=call.key, is_chat_model=True,
         timeout=call.timeout, http_client=call.http_client(),
-        additional_kwargs=extra, **call.retries)
+        additional_kwargs=extra, **call.retries, **call.header_options)
     chat_message = modules["llama_index.core.llms"].ChatMessage
     messages = [chat_message(role=m.get("role"), content=m.get("content"))
                 for m in call.messages or []]
@@ -244,7 +261,7 @@ def _llamaindex(call, modules):
 def _litellm(call, modules):
     import openai
     client = openai.OpenAI(base_url=call.v1, api_key=call.key, timeout=call.timeout,
-                           http_client=call.http_client())
+                           http_client=call.http_client(), **call.header_options)
     # litellm sets the client's retries from its own max_retries (default 2).
     options = dict(call.retries, stream=True) if call.stream else dict(call.retries)
     if call.extra:
@@ -258,9 +275,11 @@ def _litellm(call, modules):
 
 
 def _crewai(call, modules):
+    client_params = {"http_client": call.http_client()}
+    client_params.update(call.header_options)
     llm = modules["crewai"].LLM(
         model="openai/%s" % call.model, base_url=call.v1, api_key=call.key,
-        timeout=call.timeout, client_params={"http_client": call.http_client()},
+        timeout=call.timeout, client_params=client_params,
         **call.retries)
     return llm.call(call.messages)
 
@@ -272,7 +291,8 @@ def _openai_agents(call, modules):
     messages = call.messages or []
     system = [str(m.get("content")) for m in messages if m.get("role") == "system"]
     client = openai.AsyncOpenAI(base_url=call.v1, api_key=call.key, timeout=call.timeout,
-                                http_client=call.async_http_client(), **call.retries)
+                                http_client=call.async_http_client(), **call.retries,
+                                **call.header_options)
     agent = agents.Agent(
         name="Assistant", instructions="\n\n".join(system) or None,
         model=agents.OpenAIChatCompletionsModel(model=call.model, openai_client=client),
@@ -299,7 +319,8 @@ def _requests(call, modules):
             session.mount("http://", call.transport)
             session.mount("https://", call.transport)
         prepared = session.prepare_request(requests.Request(
-            "POST", call.v1 + path, headers={"Authorization": "Bearer " + call.key},
+            "POST", call.v1 + path,
+            headers=dict(call.headers, Authorization="Bearer " + call.key),
             json=call.body))
         attempt = _requests_attempt(call, prepared)
         # What requests.post does after preparing: proxies and certificates
@@ -378,7 +399,7 @@ _RUNNERS = {
 
 
 def run_framework(mode, surface_id, base_url, secret, body, timeout_ms=60000,
-                  max_retries=None, transport=None):
+                  max_retries=None, transport=None, headers=None, sdk_base_url=None):
     """Run one call through a framework. See the module docstring.
 
     `transport` is for tests: an `httpx.MockTransport` under the recorder, or a
@@ -390,9 +411,11 @@ def run_framework(mode, surface_id, base_url, secret, body, timeout_ms=60000,
         raise ValueError('%s has no sample for surface "%s"' % (mode, surface_id))
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
+    check_headers(headers)
 
     modules = _import(mode)
-    call = _Call(mode, surface_id, base_url, secret, body, timeout_ms, max_retries, transport)
+    call = _Call(mode, surface_id, base_url, secret, body, timeout_ms, max_retries, transport,
+                 headers=headers, sdk_base_url=sdk_base_url)
     outcome = {"mode": mode}
     try:
         outcome.update(ok=True, result=_plain(_RUNNERS[mode](call, modules)))
@@ -402,5 +425,5 @@ def run_framework(mode, surface_id, base_url, secret, body, timeout_ms=60000,
         if call.chunks:
             outcome["result"] = _plain(call.chunks)
     outcome["attempts"] = call.attempts
-    outcome["sdkHeaders"] = sorted(call.sdk_headers)
+    outcome["sdkHeaders"] = sorted(call.sdk_headers - ours(headers))
     return outcome

@@ -625,3 +625,28 @@ def test_make_token_refuses_bad_fields_before_running_any_cli(lab, change, says)
     res = lab.client.post("/api/targets/wif", json=dict(MAKE, **change))
     assert res.status_code == 400 and says in res.json()["error"]
     assert lab.cli.calls == []
+
+
+# ── Playground conversation: sessionId -> X-Session-Id ────────────────────
+
+@pytest.mark.parametrize("session_id, sent", [
+    ("lab-3f2a9c1e-0b7d-4e8a-9c1f-2d3e4f5a6b7c", True),
+    ("a.b_c:d-1", True),
+    (None, False),
+    ("", False),
+    ("has space", False),
+    ("x" * 129, False),
+    ("semi;colon", False),
+    (42, False),
+])
+def test_session_id_is_sent_as_x_session_id_only_when_valid(lab, session_id, sent):
+    body = dict(CHAT, keyAlias="PRIMARY")
+    if session_id is not None:
+        body["sessionId"] = session_id
+    res = lab.client.post("/api/exchange", json=body)
+    assert res.status_code == 200
+    headers = {k.lower(): v for k, v in lab.sent[0]["headers"].items()}
+    if sent:
+        assert headers["x-session-id"] == session_id
+    else:
+        assert "x-session-id" not in headers

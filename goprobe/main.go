@@ -9,7 +9,8 @@
 // One JSON job on stdin, never argv, because it carries the secret:
 //
 //	{"surface": "chat.completions", "baseUrl": "<gateway>/v1",
-//	 "secret": "...", "body": {...}, "timeoutMs": 60000}
+//	 "secret": "...", "body": {...}, "timeoutMs": 60000,
+//	 "headers": {"x-portkey-api-key": "...", ...}}   // headers optional
 //
 // One JSON outcome on stdout, the shape engine/pysdk.py documents:
 //
@@ -50,6 +51,9 @@ type job struct {
 	Secret    string          `json:"secret"`
 	Body      json.RawMessage `json:"body"`
 	TimeoutMs int             `json:"timeoutMs"`
+	// Extra request headers: another gateway's key header, a profile's
+	// non-secret headers, a session id. Absent on TokenShield calls.
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type attempt struct {
@@ -101,7 +105,8 @@ var ourHeaders = map[string]bool{
 var secretHeaders = map[string]bool{
 	"authorization": true, "x-api-key": true, "x-management-key": true, "x-admin-key": true,
 	"x-goog-api-key": true, "api-key": true, "proxy-authorization": true, "cookie": true,
-	"set-cookie": true,
+	"set-cookie": true, "x-portkey-api-key": true, "x-portkey-virtual-key": true,
+	"x-portkey-config": true, "x-bf-vk": true,
 }
 
 var headerScheme = regexp.MustCompile(`(?i)^(Bearer|Basic|Token)\s+(.+)$`)
@@ -329,11 +334,15 @@ func main() {
 	// The sample's two options, plus the recorder. The timeout is a context
 	// deadline over the whole call rather than option.WithRequestTimeout,
 	// which would add an X-Stainless-Timeout header the sample never sends.
-	client := openai.NewClient(
+	opts := []option.RequestOption{
 		option.WithBaseURL(j.BaseURL),
 		option.WithAPIKey(j.Secret),
 		option.WithMiddleware(rec.middleware),
-	)
+	}
+	for name, value := range j.Headers {
+		opts = append(opts, option.WithHeader(name, value))
+	}
+	client := openai.NewClient(opts...)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(j.TimeoutMs)*time.Millisecond)
 	defer cancel()
 

@@ -30,6 +30,10 @@ Codes were re-read from cloudgov-ai-gateway on 2026-12-23 (auth, workload,
 identity, ipallow, alias, budget and proxy packages).
 """
 
+import json
+
+from .gateways import VERDICT_RULES, value_at
+
 VERDICT_LABELS = {
     "ok": "OK",
     "auth": "Authentication",
@@ -214,8 +218,21 @@ def _guardrail_detail(message, name):
     return 'Blocked by guardrail "%s"' % name if name else "Blocked by content guardrails"
 
 
-def classify(status, headers, body, transport_error=None):
-    """Name the cause. `headers` must already be lowercased by the caller."""
+def classify(status, headers, body, transport_error=None, kind=None):
+    """Name the cause. `headers` must already be lowercased by the caller.
+
+    `kind` is the gateway kind (engine/gateways.py). None or "tokenshield" is
+    TokenShield and runs exactly the rules below, unchanged. Any other kind
+    first gets its own block and budget shapes (`_classify_kind`), and its
+    verdict names the kind as `gatewayKind`.
+    """
+    if kind is not None and kind != "tokenshield":
+        verdict = _classify_kind(kind, status, body, transport_error)
+        if verdict is None:
+            verdict = classify(status, headers, body, transport_error=transport_error)
+        verdict["gatewayKind"] = kind
+        return verdict
+
     if transport_error is not None:
         return {"kind": "transport-error", "envelope": "none", "detail": transport_error}
 
@@ -310,6 +327,104 @@ def classify(status, headers, body, transport_error=None):
     return build("unknown", err["message"] or "Unexpected status %d" % status)
 
 
+# ── other gateways ─────────────────────────────────────────────────────────
+#
+# Each gateway's own block and budget shapes are data: VERDICT_RULES in
+# engine/gateways.py, read from its docs. This reads them and holds no gateway
+# fact itself. They are checked BEFORE the TokenShield rules, which then still
+# run for everything else - a 401 is a 401 on every gateway.
+
+
+def _text_of(value):
+    """A message that may be a string or, on LiteLLM, an object."""
+    if isinstance(value, str):
+        return value
+    if _is_record(value) or isinstance(value, list):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return ""
+
+
+def _present(value):
+    return value not in (None, "", [], {})
+
+
+def _error_text(body):
+    """The error's code, type and message (object messages included), and the
+    body's own type and message, lowercased: what `mentions` searches."""
+    err = body.get("error") if _is_record(body) and _is_record(body.get("error")) else {}
+    top = body if _is_record(body) else {}
+    parts = [err.get("code"), err.get("type"), _text_of(err.get("message")),
+             top.get("type"), top.get("message")]
+    return " ".join(p if isinstance(p, str) else str(p) for p in parts if p is not None).lower()
+
+
+def _condition_holds(condition, body):
+    if "mentions" in condition:
+        return condition["mentions"] in _error_text(body)
+    if "has" in condition:
+        return _present(value_at(body, condition["has"]))
+    return value_at(body, condition["path"]) in condition["in"]
+
+
+def _rule_matches(rule, status, body):
+    covered = rule.get("status", "error")
+    if not (status >= 400 if covered == "error" else status in covered):
+        return False
+    conditions = rule.get("any")
+    return not conditions or any(_condition_holds(c, body) for c in conditions)
+
+
+def _rule_detail(spec, body):
+    found = None
+    for path in spec.get("paths", ()):
+        value = value_at(body, path)
+        if isinstance(value, list) and value:
+            found = ", ".join(str(v) for v in value)
+        elif isinstance(value, str) and value:
+            found = value
+        if found:
+            break
+    if spec.get("prefix"):
+        return spec["prefix"] + (": %s" % found if found else "")
+    return found or spec.get("default", "")
+
+
+def _rule_stage(steps, body):
+    for step in steps or ():
+        value = value_at(body, step["path"])
+        if _present(value) and ("equals" not in step or value == step["equals"]):
+            return step["is"]
+    return None
+
+
+def _rule_verdict(rule, status, body):
+    if rule["verdict"] == "ok":
+        verdict = {"kind": "ok", "envelope": detect_envelope(body), "detail": str(status)}
+    else:
+        err = normalize_error(body)
+        verdict = {"kind": rule["verdict"], "envelope": err["envelope"],
+                   "detail": _rule_detail(rule.get("detail") or {}, body)}
+        for field in ("code", "type"):
+            if field in err:
+                verdict[field] = err[field]
+        if "typeFrom" in rule and isinstance(value_at(body, rule["typeFrom"]), str):
+            verdict.setdefault("type", value_at(body, rule["typeFrom"]))
+    if rule.get("note"):
+        verdict["note"] = rule["note"]
+    stage = _rule_stage(rule.get("stage"), body)
+    if stage is not None:
+        verdict["guardrailStage"] = stage
+    return verdict
+
+
+def _classify_kind(kind, status, body, transport_error):
+    """The kind's own block or budget verdict, or None to fall through."""
+    if transport_error is not None:
+        return None
+    rule = next((r for r in VERDICT_RULES.get(kind, ()) if _rule_matches(r, status, body)), None)
+    return _rule_verdict(rule, status, body) if rule is not None else None
+
+
 # ── a stream that started fine and then failed ─────────────────────────────
 #
 # Once the gateway has written `200` and the first frame, the status is spent.
@@ -358,27 +473,32 @@ def stream_error(chunks):
     return None
 
 
-def classify_stream(status, headers, chunks):
+def classify_stream(status, headers, chunks, kind=None):
     """`classify` for a streamed answer, reading the frames as well as the status.
 
     A stream that opened with 2xx and carries no error frame is still `ok`;
     one that ended on an error frame gets the verdict that error would have
     had, with the detail saying it broke mid-stream.
     """
+    def judge(code, error_body):
+        if kind is None or kind == "tokenshield":
+            return classify(code, headers, error_body)
+        return classify(code, headers, error_body, kind=kind)
+
     if not 200 <= status < 300:
-        return classify(status, headers, None)
+        return judge(status, None)
     body = stream_error(chunks)
     if body is None:
-        return classify(status, headers, None)
+        return judge(status, None)
     err = normalize_error(body)
     if err.get("code") == "guardrail_violation":
-        verdict = classify(400, headers, body)
+        verdict = judge(400, body)
         # The stream had already opened, so the model was answering: a block
         # now is an output block, unless the frame itself says otherwise.
         verdict.setdefault("guardrailStage", "output")
         return verdict
     implied = _STREAM_ERROR_STATUS.get(err.get("type"), 502)
-    verdict = classify(implied, headers, body)
+    verdict = judge(implied, body)
     verdict["detail"] = "Stream broke after it started: %s" % verdict["detail"]
     if verdict["kind"] == "guardrail":
         verdict.setdefault("guardrailStage", "output")
@@ -397,5 +517,9 @@ def reclassify_stream_exchange(exchange):
     if exchange.get("transportError") is not None or not isinstance(chunks, list):
         return exchange
     status = response.get("status") or 0
-    exchange["verdict"] = classify_stream(status, response.get("headers") or {}, chunks)
+    # Another gateway's stream keeps its kind: the transport put it on the
+    # verdict, and the frames are read with that kind's shapes.
+    kind = (exchange.get("verdict") or {}).get("gatewayKind")
+    exchange["verdict"] = classify_stream(status, response.get("headers") or {}, chunks,
+                                          kind=kind)
     return exchange

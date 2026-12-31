@@ -31,6 +31,14 @@ SECRET_HEADERS = frozenset(
         "proxy-authorization",
         "cookie",
         "set-cookie",
+        # Other gateways' key headers (engine/gateways.py): Portkey's API key,
+        # its legacy virtual key and its config (an inline config can carry
+        # provider keys), and Bifrost's virtual key. The client's redact.ts
+        # lists the same four.
+        "x-portkey-api-key",
+        "x-portkey-virtual-key",
+        "x-portkey-config",
+        "x-bf-vk",
     ]
 )
 

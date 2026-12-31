@@ -18,6 +18,7 @@ defaults for the same reason.
 import re
 from urllib.parse import urlsplit
 
+from .gateways import KIND_IDS, headers_error, kind_by_id, kind_of
 from .mask import mask_secret
 from .wif import looks_like_workload_token, masked_for, parse_spec, public_wif, JWT_SHAPE
 
@@ -53,6 +54,9 @@ class TargetRegistry:
     def __init__(self, config):
         self._config = config
         self._session_profiles = {}
+        #: A session gateway's extra headers, by profile id. Apart from the
+        #: profile so nothing that echoes a profile carries a value.
+        self._session_headers = {}
         self._session_keys = {}
         self._session_wif = {}
 
@@ -61,10 +65,14 @@ class TargetRegistry:
     def profiles(self):
         # `usageLookup` says only whether a read-only ClickHouse is configured
         # for that gateway, never where it is or how to sign in to it.
+        # `kind` is always given (TokenShield when the profile names none), and
+        # `headerNames` are names only: header values are never sent back.
         lookup = self._config.has_usage_lookup
         return (
-            [dict(p, source="file", usageLookup=lookup(p["id"])) for p in self._config.profiles]
-            + [dict(p, source="session", usageLookup=lookup(p["id"]))
+            [dict(p, source="file", usageLookup=lookup(p["id"]), kind=kind_of(p)["id"],
+                  headerNames=self.header_names(p["id"])) for p in self._config.profiles]
+            + [dict(p, source="session", usageLookup=lookup(p["id"]), kind=kind_of(p)["id"],
+                    headerNames=self.header_names(p["id"]))
                for p in self._session_profiles.values()]
         )
 
@@ -85,6 +93,15 @@ class TargetRegistry:
 
     def profile(self, profile_id):
         return self._config.profile(profile_id) or self._session_profiles.get(profile_id)
+
+    def headers_for(self, profile_id):
+        """A gateway's extra headers, name -> value, file first ({} when none)."""
+        if self._config.profile(profile_id) is not None:
+            return self._config.headers_for(profile_id)
+        return dict(self._session_headers.get(profile_id) or {})
+
+    def header_names(self, profile_id):
+        return list(self.headers_for(profile_id).keys())
 
     def secret_for(self, alias):
         found = self._config.secret_for(alias)
@@ -116,9 +133,10 @@ class TargetRegistry:
 
     # ── writes ────────────────────────────────────────────────────────────
 
-    def add_profile(self, label=None, base_url=None):
+    def add_profile(self, label=None, base_url=None, kind=None, headers=None):
         label = _trimmed(label)
         raw_url = _trimmed(base_url)
+        kind_id = _trimmed(kind)
 
         if not raw_url:
             return _fail("Base URL is required.")
@@ -134,6 +152,20 @@ class TargetRegistry:
             return _fail("Do not put credentials in the URL. Add the key as a separate entry.")
         if parts.query or parts.fragment:
             return _fail("Base URL must not contain a query string or fragment.")
+
+        # The gateway kind: absent means TokenShield. Checked before anything
+        # is stored, like the headers below.
+        if kind is not None and (not isinstance(kind, str)
+                                 or (kind_id and kind_by_id(kind_id) is None)):
+            return _fail('Unknown gateway kind "%s". Use one of: %s.'
+                         % (kind, ", ".join(KIND_IDS)))
+        gateway_kind = kind_of({"kind": kind_id})
+        if headers is not None and not isinstance(headers, dict):
+            return _fail("headers must be an object of header name to value.")
+        extra = dict(headers or {})
+        error = headers_error(gateway_kind, extra)
+        if error is not None:
+            return _fail(error)
 
         # Keep any path prefix (a gateway can sit behind /gateway on a proxy) but
         # drop the trailing slash so path joining stays predictable.
@@ -152,8 +184,13 @@ class TargetRegistry:
                          % (profile_id, existing))
 
         profile = {"id": profile_id, "label": final_label, "baseUrl": final_base}
+        if kind_id:
+            profile["kind"] = kind_id
         self._session_profiles[profile_id] = profile
-        return {"ok": True, "value": dict(profile, source="session")}
+        if extra:
+            self._session_headers[profile_id] = extra
+        return {"ok": True, "value": dict(profile, source="session", kind=gateway_kind["id"],
+                                          headerNames=list(extra.keys()))}
 
     def add_key(self, alias=None, secret=None, kind=None):
         alias = _trimmed(alias)
@@ -262,6 +299,7 @@ class TargetRegistry:
         if profile_id not in self._session_profiles:
             return _fail('No session gateway with id "%s".' % profile_id)
         del self._session_profiles[profile_id]
+        self._session_headers.pop(profile_id, None)
         return {"ok": True, "value": None}
 
     def remove_key(self, alias):

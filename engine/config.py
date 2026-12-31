@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .gateways import KIND_IDS, headers_error, kind_by_id, kind_of, parse_header_line
 from .mask import mask_secret
 from .wif import GATEWAY_AUDIENCE, masked_for, parse_spec, public_wif
 
@@ -113,6 +114,10 @@ class LabConfig:
             )
 
         self.profiles = self._load_profiles(raw)
+        # Non-secret headers per profile id, from TSLAB_HEADERS_<ID>. Held apart
+        # from the profile so no payload that echoes a profile carries a value;
+        # /api/config shows only the names.
+        self._profile_headers = self._load_headers(raw)
         self._secrets, self.key_refs = self._load_keys(raw)
         # Workload identity sign-ins, by alias. Listed beside the keys so the UI
         # picks them the same way; resolved by `wif_for`, never `secret_for`.
@@ -186,13 +191,23 @@ class LabConfig:
                 )
                 continue
             label = (parts[0] or "").strip() or _id_from_var(name, "TSLAB_PROFILE_")
-            profiles.append(
-                {
-                    "id": _id_from_var(name, "TSLAB_PROFILE_"),
-                    "label": label,
-                    "baseUrl": base.strip().rstrip("/"),
-                }
-            )
+            # The optional third part is the gateway kind. Absent means
+            # TokenShield, so every line written before kinds still works -
+            # and gets no `kind` key, so its profile is exactly as before.
+            kind = parts[2].strip() if len(parts) > 2 else ""
+            if kind and kind_by_id(kind) is None:
+                self.warnings.append(
+                    '%s names an unknown gateway kind "%s" — use one of: %s. Ignored.'
+                    % (name, kind, ", ".join(KIND_IDS)))
+                continue
+            profile = {
+                "id": _id_from_var(name, "TSLAB_PROFILE_"),
+                "label": label,
+                "baseUrl": base.strip().rstrip("/"),
+            }
+            if kind:
+                profile["kind"] = kind
+            profiles.append(profile)
         if not profiles:
             profiles = [dict(p) for p in FALLBACK_PROFILES]
             if self.env_file_found:
@@ -200,6 +215,29 @@ class LabConfig:
                     "No TSLAB_PROFILE_* entries found — using built-in defaults."
                 )
         return profiles
+
+    def _load_headers(self, raw):
+        """TSLAB_HEADERS_<ID>=Name: value; Name2: value, checked against the
+        profile's kind. A value is never echoed in a warning."""
+        out = {}
+        for name, value in raw.items():
+            if not name.startswith("TSLAB_HEADERS_"):
+                continue
+            profile_id = _id_from_var(name, "TSLAB_HEADERS_")
+            profile = self.profile(profile_id)
+            if profile is None:
+                self.warnings.append('%s names no gateway in .env.local ("%s"). Ignored.'
+                                     % (name, profile_id))
+                continue
+            headers, problems = parse_header_line(value)
+            problem = problems[0] if problems else headers_error(kind_of(profile), headers)
+            if problem:
+                self.warnings.append("%s is malformed — %s Ignored."
+                                     % (name, problem.rstrip(".") + "."))
+                continue
+            if headers:
+                out[profile_id] = headers
+        return out
 
     def _load_keys(self, raw):
         secrets = {}
@@ -328,6 +366,14 @@ class LabConfig:
     def has_usage_lookup(self, profile_id):
         return profile_id in self._clickhouse
 
+    def headers_for(self, profile_id):
+        """The profile's extra headers, name -> value ({} when none). Values
+        go on the wire only; payloads carry `header_names`."""
+        return dict(self._profile_headers.get(profile_id) or {})
+
+    def header_names(self, profile_id):
+        return list((self._profile_headers.get(profile_id) or {}).keys())
+
     def profile(self, profile_id):
         return next((p for p in self.profiles if p["id"] == profile_id), None)
 
@@ -341,7 +387,8 @@ class LabConfig:
         until then the engine has no in-memory registry to report.
         """
         return {
-            "profiles": [dict(p, source="file", usageLookup=self.has_usage_lookup(p["id"]))
+            "profiles": [dict(p, source="file", usageLookup=self.has_usage_lookup(p["id"]),
+                              kind=kind_of(p)["id"], headerNames=self.header_names(p["id"]))
                          for p in self.profiles],
             "keys": [dict(k, source="file") for k in self.key_refs],
             "defaults": {

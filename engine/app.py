@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -26,12 +27,14 @@ from .prompts import build_prompt_body, estimate_run, evaluate_prompt_outcome, \
 from .scenario_bodies import SCENARIO_BODIES, SUITE_ORDER, resolve_body
 from .scenarios import DEFAULT_MARKER_KIND, MARKERS, OUTCOMES, evaluate_scenario
 from .config import LabConfig
+from .gateways import (feature_refusal, gateway_kinds, has_surface, kind_of, plan_request,
+                       supports, surface_refusal, surface_sentence)
 from .governance import CROSS_PROVIDER_PROBES
 from .mask import mask_secret
 from .management import (alias_for, read_created_key, redact_minted_key,
                          summarise_minted_key)
 from .registry import TargetRegistry
-from .report import report_to_markdown
+from .report import gateway_summary, poc_to_csv, poc_to_markdown, report_to_markdown
 from .store import ExchangeStore
 from .client import Client, extract_models
 from .mock_mcp import MockMcpServer, describe_requests, handle_rpc
@@ -159,6 +162,34 @@ def config():
     })
 
 
+@app.get("/api/gateway-kinds")
+def gateway_kinds_route():
+    """The gateway kinds the lab can test (engine/gateways.py). The web app
+    reads every gateway fact from here and hard-codes none."""
+    return LabJSON(gateway_kinds())
+
+
+def _error_response(error):
+    """A target error as a 400: a sentence, or a body that already has a code."""
+    return LabJSON(error if isinstance(error, dict) else {"error": error}, status_code=400)
+
+
+def _feature_gate(target, feature):
+    """400 not_available_for_gateway when the target's kind lacks one of the
+    lab's TokenShield-shaped features (gateways.supports), before anything is
+    sent. None when it may go ahead."""
+    if supports(target["kind"], feature):
+        return None
+    return LabJSON(feature_refusal(target["kind"], feature), status_code=400)
+
+
+def _surface_gate(target, surface):
+    """400 before anything is sent when the target's kind lacks the surface."""
+    if has_surface(target["kind"], surface["id"]):
+        return None
+    return LabJSON(surface_refusal(target["kind"], surface["id"]), status_code=400)
+
+
 #: Same values as the Node backend. A request for more than MAX is clamped, not
 #: refused - the UI's "show everything" control sends a large number on purpose.
 DEFAULT_RUN_PAGE = 50
@@ -248,6 +279,9 @@ def _resolve_target(body):
     profile = _registry.profile(profile_id)
     if profile is None:
         return None, 'Unknown profile "%s"' % profile_id
+    # TokenShield when the profile names no kind, and then nothing here
+    # changes: same scheme default, no extra headers unless configured.
+    kind = kind_of(profile)
 
     raw_alias = body.get("keyAlias")
     key_alias = raw_alias if isinstance(raw_alias, str) and raw_alias else None
@@ -261,13 +295,18 @@ def _resolve_target(body):
             wif = _registry.wif_for(key_alias)
             if wif is None:
                 return None, 'Unknown key alias "%s"' % key_alias
+            if not supports(kind, "wif"):
+                # Before any token is made: no other gateway reads one.
+                return None, feature_refusal(kind, "wif")
             # Raises WifTokenUnavailable -> 400 wif_token_unavailable, before
             # anything is sent or recorded.
             secret = _wif_tokens.token_for(wif)
             credential = credential_for(wif, secret)
 
     requested = body.get("scheme")
-    scheme = requested if isinstance(requested, str) and requested in VALID_SCHEMES else "bearer"
+    # None when the request names no scheme: the request plan then uses the
+    # kind's key header for each surface - Bearer on TokenShield, as always.
+    scheme = requested if isinstance(requested, str) and requested in VALID_SCHEMES else None
     return (
         {
             "profile": profile,
@@ -276,9 +315,23 @@ def _resolve_target(body):
             "scheme": scheme if secret is not None else "none",
             # None for an API key; the transport records that as api_key.
             "credential": credential,
+            "kind": kind,
+            # Non-secret, from TSLAB_HEADERS_<ID> or the console. {} when none.
+            "headers": _registry.headers_for(profile["id"]),
         },
         None,
     )
+
+
+def _transport_for(target, **overrides):
+    """The transport for a resolved target. `overrides` replace fields for one
+    call (the unauthenticated scenario drops the key)."""
+    fields = dict(profile=target["profile"], key_alias=target["keyAlias"],
+                  secret=target["secret"], scheme=target["scheme"],
+                  timeout_ms=_config.timeout_ms, credential=target["credential"],
+                  profile_headers=target.get("headers"))
+    fields.update(overrides)
+    return Transport(**fields)
 
 
 @app.post("/api/exchange")
@@ -292,45 +345,167 @@ async def exchange(request: Request):
     if surface is None:
         return LabJSON({"error": 'Unknown surface "%s"' % surface_id}, status_code=400)
 
+    client = raw.get("client", "raw")
+    if client is None:
+        client = "raw"
+    if not isinstance(client, str) or client not in EXCHANGE_CLIENTS:
+        return LabJSON({"error": 'Unknown client "%s". Use one of: %s.'
+                                 % (client, ", ".join(EXCHANGE_CLIENTS))}, status_code=400)
+    sends = EXCHANGE_CLIENTS[client][1]
+    if client != "raw" and surface["id"] not in sends:
+        return LabJSON({"error": "%s cannot send %s; it sends %s." % (
+            client, surface["label"], " and ".join(surface_by_id(s)["label"] for s in sends))},
+            status_code=400)
+
     target, error = _resolve_target(raw)
     if error is not None:
-        return LabJSON({"error": error}, status_code=400)
+        return _error_response(error)
+    gate = _surface_gate(target, surface)
+    if gate is not None:
+        return gate
 
-    transport = Transport(
-        profile=target["profile"],
-        key_alias=target["keyAlias"],
-        secret=target["secret"],
-        scheme=target["scheme"],
-        timeout_ms=_config.timeout_ms,
-        credential=target["credential"],
-    )
-    result = transport.call(surface, raw.get("body"))
+    # The Playground conversation's id, sent in the header the gateway kind
+    # reads it from (X-Session-Id on TokenShield). Anything malformed is dropped.
+    session_id = raw.get("sessionId")
+    if not (isinstance(session_id, str) and SESSION_ID.match(session_id)):
+        session_id = None
+
+    if client != "raw":
+        return _exchange_with_client(client, surface, target, raw, session_id)
+
+    transport = _transport_for(target)
+    result = transport.call(surface, raw.get("body"), session_id=session_id)
     _store.add(result)
     return LabJSON(result)
 
 
+#: A Playground conversation's id, sent as X-Session-Id. Anything else is
+#: dropped rather than sent, so a bad value never reaches the gateway.
+SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+#: Playground "Send with": client -> (the SDK compare mode that runs it, the
+#: surfaces it sends). `raw` is the lab's own call, unchanged.
+EXCHANGE_CLIENTS = {
+    "raw": ("raw", ()),
+    "openai-python": ("openai-python", ("chat.completions", "responses")),
+    "openai-node": ("openai-sdk", ("chat.completions", "responses")),
+    "anthropic-python": ("anthropic-python", ("messages",)),
+    "anthropic-node": ("anthropic-sdk", ("messages",)),
+}
+
+def _plan_for(target, surface, session_id=None):
+    """The request plan (engine/gateways.py) for a resolved target and surface."""
+    return plan_request(target["profile"], surface["id"], surface["path"],
+                        scheme=target["scheme"], secret=target["secret"],
+                        profile_headers=target["headers"], session_id=session_id)
+
+
+def _run_client(mode, surface, target, body, max_retries, session_id=None):
+    """One call through a client runner: the Python SDKs, the Node probe, the
+    frameworks or curl/Go. Returns the runner's raw outcome. Raises ValueError
+    (a 400) or ProbeUnavailable (a 503), as /api/compare answers them.
+
+    Every runner gets the plan's SDK base and default headers, so each client
+    reaches the gateway exactly where the lab's own call does. On TokenShield
+    that base is what each runner built for itself before, and there are no
+    default headers unless the profile has some.
+    """
+    base_url = target["profile"]["baseUrl"]
+    plan = _plan_for(target, surface, session_id)
+    # Every client sends its credential the way it does by default (or as its
+    # docs sample does); the target's scheme picker steers raw HTTP only.
+    if mode in PYTHON_SDK_SCHEME:
+        # In-process, no subprocess: the official Python packages.
+        return run_sdk(
+            mode, surface["id"], base_url, target["secret"], PYTHON_SDK_SCHEME[mode], body,
+            timeout_ms=_config.timeout_ms, max_retries=max_retries,
+            headers=plan.sdk_headers, sdk_base_url=plan.sdk_base_url)
+    if mode in NODE_SDK_PACKAGES:
+        return run_probe(
+            mode, surface["id"], body, base_url, target["secret"],
+            max_retries=max_retries, timeout_ms=_config.timeout_ms,
+            headers=plan.sdk_headers, sdk_base_url=plan.sdk_base_url)
+    if mode in FRAMEWORK_MODES:
+        return run_framework(
+            mode, surface["id"], base_url, target["secret"], body,
+            timeout_ms=_config.timeout_ms, max_retries=max_retries,
+            headers=plan.sdk_headers, sdk_base_url=plan.sdk_base_url)
+    if mode in CLI_MODES:
+        return run_cli(
+            mode, surface["id"], base_url, target["secret"], body,
+            timeout_ms=_config.timeout_ms, headers=plan.sdk_headers,
+            sdk_base_url=plan.sdk_base_url)
+    raise ProbeUnavailable("the lab has no runner for %s yet" % mode)
+
+
+def _outcome_for(reported, target):
+    """The runner's outcome as Exchanges, each stamped and stored."""
+    outcome = outcome_from_probe(reported, target["profile"], target["keyAlias"],
+                                 target["secret"], kind=target["kind"]["id"])
+    for attempt in outcome["attempts"]:
+        # Contract C2, stamped here because the probe knows only the secret.
+        # Absent when no credential was presented, as on the engine's own calls.
+        if attempt.get("keyAlias") is not None:
+            attempt["credential"] = dict(target["credential"] or API_KEY_CREDENTIAL)
+        _store.add(attempt)
+    return outcome
+
+
+def _max_retries(raw):
+    value = raw.get("maxRetries")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0 or value > 5:
+        return 0
+    return int(value)
+
+
+def _exchange_with_client(client, surface, target, raw, session_id):
+    """Playground "Send with": the body through a real client, answered in the
+    exchange shape plus `client` and `clientVersion`. The exchange is the
+    client's last HTTP attempt (retries are 0 unless `maxRetries` says so)."""
+    mode = EXCHANGE_CLIENTS[client][0]
+    version = installed_sdk_versions().get(mode)
+    try:
+        reported = _run_client(mode, surface, target, raw.get("body"), _max_retries(raw),
+                               session_id=session_id)
+    except ValueError as refused:
+        return LabJSON({"error": str(refused)}, status_code=400)
+    except ProbeUnavailable as unavailable:
+        return LabJSON({"error": "SDK probe unavailable: %s" % unavailable}, status_code=503)
+    outcome = _outcome_for(reported, target)
+    if not outcome["attempts"]:
+        # The client refused before sending anything (a missing required
+        # field, mostly): nothing reached the gateway, so there is no exchange.
+        failure = outcome.get("failure") or {}
+        return LabJSON({"error": "%s sent nothing: %s" % (client, failure.get("message") or
+                                                          "the client refused the request"),
+                        "client": client, "clientVersion": version,
+                        "failure": failure}, status_code=400)
+    result = dict(outcome["attempts"][-1])
+    result["client"] = client
+    result["clientVersion"] = version
+    return LabJSON(result)
+
+
 def _client_for(target):
-    return Client(
-        Transport(
-            profile=target["profile"],
-            key_alias=target["keyAlias"],
-            secret=target["secret"],
-            scheme=target["scheme"],
-            timeout_ms=_config.timeout_ms,
-            credential=target["credential"],
-        )
-    )
+    return Client(_transport_for(target))
 
 
-async def _target_from(request):
-    """(client, target, error_response). Every gateway-calling endpoint starts here."""
+async def _target_and_client(request):
+    """(client, raw, target, error_response). Every gateway-calling endpoint
+    starts here."""
     raw = await request.json() if await request.body() else {}
     if not isinstance(raw, dict):
         raw = {}
     target, error = _resolve_target(raw)
     if error is not None:
-        return None, raw, LabJSON({"error": error}, status_code=400)
-    return _client_for(target), raw, None
+        return None, raw, None, _error_response(error)
+    return _client_for(target), raw, target, None
+
+
+async def _target_from(request):
+    """(client, raw, error_response), for endpoints that need no more."""
+    client, raw, _target, error = await _target_and_client(request)
+    return client, raw, error
 
 
 @app.post("/api/models")
@@ -379,9 +554,12 @@ async def preflight(request: Request):
 
 @app.post("/api/mcp/browse")
 async def mcp_browse(request: Request):
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
+    gate = _feature_gate(target, "mcp")
+    if gate is not None:
+        return gate
 
     servers = client.mcp_list_servers()
     tools = client.mcp_list_tools()
@@ -409,9 +587,12 @@ async def mcp_browse(request: Request):
 
 @app.post("/api/mcp/test")
 async def mcp_test(request: Request):
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
+    gate = _feature_gate(target, "mcp")
+    if gate is not None:
+        return gate
     server = raw.get("server") if isinstance(raw.get("server"), str) else ""
     if not server:
         return LabJSON({"error": "A server id or name is required."}, status_code=400)
@@ -422,9 +603,12 @@ async def mcp_test(request: Request):
 
 @app.post("/api/mcp/call")
 async def mcp_call(request: Request):
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
+    gate = _feature_gate(target, "mcp")
+    if gate is not None:
+        return gate
     server = raw.get("server") if isinstance(raw.get("server"), str) else ""
     name = raw.get("name") if isinstance(raw.get("name"), str) else ""
     if not server or not name:
@@ -436,9 +620,12 @@ async def mcp_call(request: Request):
 
 @app.post("/api/mcp/aggregate")
 async def mcp_aggregate(request: Request):
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
+    gate = _feature_gate(target, "mcp")
+    if gate is not None:
+        return gate
     exchange = client.mcp_aggregate(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     )
@@ -629,13 +816,12 @@ async def stream(request: Request):
 
     target, error = _resolve_target(raw)
     if error is not None:
-        return LabJSON({"error": error}, status_code=400)
+        return _error_response(error)
+    gate = _surface_gate(target, surface)
+    if gate is not None:
+        return gate
 
-    transport = Transport(
-        profile=target["profile"], key_alias=target["keyAlias"],
-        secret=target["secret"], scheme=target["scheme"], timeout_ms=_config.timeout_ms,
-        credential=target["credential"],
-    )
+    transport = _transport_for(target)
 
     frames = queue.Queue()
     stop = threading.Event()
@@ -839,7 +1025,7 @@ async def prompts_run(request: Request):
     spent. Every case here reaches a provider, so being able to see what would
     be sent is not a nicety.
     """
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
     if client.transport.secret is None:
@@ -871,7 +1057,7 @@ async def prompts_run(request: Request):
                 {
                     "caseId": c["id"],
                     "surface": sfc,
-                    "path": "/v1/responses" if sfc == "responses" else "/v1/chat/completions",
+                    "path": _plan_for(target, surface_by_id(sfc)).path,
                     "body": build_prompt_body(sfc, c, model, mcp_server_url),
                 }
                 for c in cases for sfc in surfaces
@@ -918,6 +1104,12 @@ async def scenarios_run(request: Request):
     model. `markerKind` picks the made-up value probe scenarios hide (default
     email). A scenario whose body asks for `stream: true` is read as a stream,
     so a guardrail that blocks mid-answer is seen as an output block.
+
+    Comparing gateways (docs/GATEWAYS.md, POC compare): gateways name models
+    differently, so a target may carry its own `model`. When every target has
+    one, the run loops target x scenario with each target's model and `models`
+    is ignored. Every row names its target's `gatewayKind`; a scenario on a
+    surface that gateway lacks is a `notAvailable` row and nothing is sent.
     """
     raw = await request.json() if await request.body() else {}
     if not isinstance(raw, dict):
@@ -952,16 +1144,29 @@ async def scenarios_run(request: Request):
         body = entry if isinstance(entry, dict) else {}
         target, error = _resolve_target(body)
         if error is not None:
-            return LabJSON({"error": error}, status_code=400)
+            return _error_response(error)
         label = body["label"] if isinstance(body.get("label"), str) and body["label"] \
             else target["profile"]["label"]
+        target_model = body.get("model")
+        if target_model is not None and not isinstance(target_model, str):
+            return LabJSON({"error": 'Target "%s": "model" must be a model name.' % label},
+                           status_code=400)
         if target["secret"] is None and needs_credential:
             return LabJSON({"error":
                 'Target "%s" has no credential, but suite "%s" needs one. Every authenticated '
                 "scenario would return 401 and be reported inconclusive, which is "
                 'indistinguishable from the gateway being down. Pass "keyAlias".'
                 % (label, suite["id"])}, status_code=400)
-        resolved.append({"label": label, "target": target})
+        resolved.append({"label": label, "target": target,
+                         "model": target_model.strip() if target_model else None})
+
+    # Each target's own model, when every target names one.
+    with_model = [e for e in resolved if e["model"]]
+    per_target = len(with_model) == len(resolved)
+    if with_model and not per_target:
+        return LabJSON({"error": 'Give every target its own "model", or none of them. '
+                                 "Gateways name models differently, so a target without one "
+                                 "would run a model it may not have."}, status_code=400)
 
     model = raw["model"] if isinstance(raw.get("model"), str) and raw["model"] \
         else DEFAULT_RUN_MODEL
@@ -971,14 +1176,16 @@ async def scenarios_run(request: Request):
         if isinstance(raw.get("paceMs"), (int, float)) and not isinstance(raw.get("paceMs"), bool) \
         else 0
 
-    raw_models = raw.get("models")
+    raw_models = None if per_target else raw.get("models")
     if raw_models is not None and not (
             isinstance(raw_models, list)
             and all(isinstance(m, str) and m.strip() for m in raw_models)):
         return LabJSON({"error": '"models" must be a list of model names.'}, status_code=400)
     # Duplicates dropped, order kept: the first model is the report's `model`.
     models = list(dict.fromkeys(m.strip() for m in raw_models or [])) or [model]
-    if len(models) > MAX_RUN_MODELS:
+    if per_target:
+        models = list(dict.fromkeys(e["model"] for e in resolved))
+    if len(models) > MAX_RUN_MODELS and not per_target:
         return LabJSON({"error": "At most %d models per run; this one asked for %d."
                                  % (MAX_RUN_MODELS, len(models))}, status_code=400)
     model = models[0]
@@ -998,18 +1205,17 @@ async def scenarios_run(request: Request):
         surface = surface_by_id(scenario["surface"])
         if surface is None:
             return None
+        t = entry["target"]
+        if not has_surface(t["kind"], surface["id"]):
+            # Said on the row rather than skipped, so the comparison grid shows
+            # the gap; nothing is sent.
+            return _not_available_row(scenario, suite["id"], entry["label"], run_model,
+                                      t["kind"], surface)
         # `unauthenticated` overrides the target's key for this one call - the
         # front-door check has to be able to arrive without a credential.
         unauth = scenario.get("unauthenticated") is True
-        t = entry["target"]
-        transport = Transport(
-            profile=t["profile"],
-            key_alias=None if unauth else t["keyAlias"],
-            secret=None if unauth else t["secret"],
-            scheme="none" if unauth else t["scheme"],
-            timeout_ms=_config.timeout_ms,
-            credential=None if unauth else t["credential"],
-        )
+        transport = _transport_for(t) if not unauth else _transport_for(
+            t, key_alias=None, secret=None, scheme="none", credential=None)
         body = resolve_body(scenario["body"], run_model, embed_model,
                             marker["marker"], marker["recipe"], marker["variants"])
         if isinstance(body, dict) and body.get("stream") is True and is_streamable(surface):
@@ -1021,30 +1227,40 @@ async def scenarios_run(request: Request):
         else:
             exchange = transport.call(surface, body)
         _store.add(exchange)
-        return evaluate_scenario(scenario, suite["id"], exchange, entry["label"],
-                                 model=run_model, marker_kind=marker_kind)
+        result = evaluate_scenario(scenario, suite["id"], exchange, entry["label"],
+                                   model=run_model, marker_kind=marker_kind)
+        result["gatewayKind"] = t["kind"]["id"]
+        return result
+
+    # (target, model) in run order: models x targets as before, or each target
+    # with its own model.
+    if per_target:
+        plan = [(entry, entry["model"]) for entry in resolved]
+    else:
+        plan = [(entry, run_model) for run_model in models for entry in resolved]
 
     def work(emit, stop):
         results = []
         emit("start", {
             "suiteId": suite["id"],
-            "total": len(chosen) * len(resolved) * len(models),
+            "total": len(chosen) * len(plan),
             "skippedSpending": len(scenario_ids) - len(chosen),
             "models": models,
             "markerKind": marker_kind,
+            "perTargetModels": per_target,
+            "targets": [_report_target(e, per_target) for e in resolved],
         })
-        for run_model in models:
-            for entry in resolved:
-                for scenario in chosen:
-                    if stop.is_set():
-                        break
-                    result = run_one(entry, scenario, run_model, stop)
-                    if result is None:
-                        continue
-                    results.append(result)
-                    emit("result", result)
-                    if pace_ms > 0:
-                        time.sleep(pace_ms / 1000.0)
+        for entry, run_model in plan:
+            for scenario in chosen:
+                if stop.is_set():
+                    break
+                result = run_one(entry, scenario, run_model, stop)
+                if result is None:
+                    continue
+                results.append(result)
+                emit("result", result)
+                if pace_ms > 0 and not result.get("notAvailable"):
+                    time.sleep(pace_ms / 1000.0)
 
         tally = {o: 0 for o in OUTCOMES}
         for r in results:
@@ -1058,8 +1274,8 @@ async def scenarios_run(request: Request):
             "models": models,
             "markerKind": marker_kind,
             "embedModel": embed_model,
-            "targets": [{"label": e["label"], "baseUrl": e["target"]["profile"]["baseUrl"],
-                         "keyAlias": e["target"]["keyAlias"]} for e in resolved],
+            "perTargetModels": per_target,
+            "targets": [_report_target(e, per_target) for e in resolved],
             "results": results,
             "tally": tally,
         }
@@ -1067,6 +1283,44 @@ async def scenarios_run(request: Request):
         emit("done", report)
 
     return _relay(work)
+
+
+def _report_target(entry, per_target):
+    """A target as the report names it: label, base URL, key, and its kind
+    (and its own model, in a gateway comparison)."""
+    out = {"label": entry["label"], "baseUrl": entry["target"]["profile"]["baseUrl"],
+           "keyAlias": entry["target"]["keyAlias"],
+           "gatewayKind": entry["target"]["kind"]["id"]}
+    if per_target:
+        out["model"] = entry["model"]
+    return out
+
+
+def _not_available_row(scenario, suite_id, label, model, kind, surface):
+    """A scenario row for a surface this gateway does not have: nothing was
+    sent, so nothing was tested."""
+    row = {
+        "scenarioId": scenario["id"],
+        "title": scenario["title"],
+        "suiteId": suite_id,
+        "outcome": "inconclusive",
+        "failures": [surface_sentence(kind, surface["id"]) + " Nothing was sent."],
+        "exchangeId": None,
+        "status": None,
+        "verdict": "unknown",
+        "envelope": "none",
+        "totalMs": 0,
+        "targetLabel": label,
+        "reference": scenario.get("reference") or "measured",
+        "notAvailable": True,
+        "gatewayKind": kind["id"],
+    }
+    if model is not None:
+        row["model"] = model
+    probe = (scenario.get("expect") or {}).get("probe")
+    if probe is not None:
+        row["probe"] = probe
+    return row
 
 
 # ── session targets ────────────────────────────────────────────────────────
@@ -1081,7 +1335,8 @@ async def add_profile(request: Request):
     raw = await request.json() if await request.body() else {}
     if not isinstance(raw, dict):
         raw = {}
-    result = _registry.add_profile(label=raw.get("label"), base_url=raw.get("baseUrl"))
+    result = _registry.add_profile(label=raw.get("label"), base_url=raw.get("baseUrl"),
+                                   kind=raw.get("kind"), headers=raw.get("headers"))
     if not result["ok"]:
         return LabJSON({"error": result["error"]}, status_code=400)
     # FLAT, not wrapped. The gate caught this wrapped in {"profile": ...} on the
@@ -1174,7 +1429,10 @@ async def mint_key(request: Request):
 
     target, error = _resolve_target(raw)
     if error is not None:
-        return LabJSON({"error": error}, status_code=400)
+        return _error_response(error)
+    gate = _feature_gate(target, "mint")
+    if gate is not None:
+        return gate
 
     spec = raw.get("request")
     if not isinstance(spec, dict):
@@ -1216,7 +1474,7 @@ async def mint_key(request: Request):
 
 
 @app.post("/api/scenarios/export")
-def export_report():
+async def export_report(request: Request):
     """Write the last suite report to `out/`.
 
     The only disk write this tool performs that is not `.env.local`, and it
@@ -1230,6 +1488,9 @@ def export_report():
     report = _last_report["value"]
     if report is None:
         return LabJSON({"error": "Nothing to export yet."}, status_code=400)
+    raw = await request.json() if await request.body() else None
+    if isinstance(raw, dict) and raw.get("format") == "poc":
+        return _export_poc(report)
 
     out_dir = pathlib.Path(_config.env_file).parent / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1242,6 +1503,27 @@ def export_report():
     md_path.write_text(report_to_markdown(report), encoding="utf-8")
 
     return LabJSON({"jsonPath": str(json_path), "mdPath": str(md_path)})
+
+
+def _export_poc(report):
+    """`{"format": "poc"}`: the last run as a POC report (docs/GATEWAYS.md,
+    "POC compare"): JSON, Markdown and CSV in `out/`, beside the plain export,
+    and the per-gateway summary in the answer."""
+    summary = gateway_summary(report)
+    out_dir = pathlib.Path(_config.env_file).parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = report["startedAt"].replace(":", "-").replace(".", "-")
+    # The suite id is one of SUITES, so it is safe in a file name.
+    base = out_dir / ("%s-poc-%s" % (report["suiteId"], stamp))
+    paths = {"jsonPath": base.with_suffix(".json"), "mdPath": base.with_suffix(".md"),
+             "csvPath": base.with_suffix(".csv")}
+    paths["jsonPath"].write_text(json.dumps(dict(report, summary=summary), indent=2,
+                                            ensure_ascii=False), encoding="utf-8")
+    paths["mdPath"].write_text(poc_to_markdown(report, summary), encoding="utf-8")
+    paths["csvPath"].write_text(poc_to_csv(report), encoding="utf-8")
+    payload = {name: str(path) for name, path in paths.items()}
+    payload["summary"] = summary
+    return LabJSON(payload)
 
 
 # ── model probing ──────────────────────────────────────────────────────────
@@ -1259,9 +1541,12 @@ async def probe_models(request: Request):
     from the key's catalogue would itself be a finding: a gate not applied on
     that surface.
     """
-    client, raw, err = await _target_from(request)
+    client, raw, target, err = await _target_and_client(request)
     if err is not None:
         return err
+    gate = _feature_gate(target, "modelProbe")
+    if gate is not None:
+        return gate
 
     candidates = ([m for m in raw["models"] if isinstance(m, str)][:12]
                   if isinstance(raw.get("models"), list) else list(CROSS_PROVIDER_PROBES))
@@ -1427,7 +1712,10 @@ async def compare(request: Request):
 
     target, error = _resolve_target(raw)
     if error is not None:
-        return LabJSON({"error": error}, status_code=400)
+        return _error_response(error)
+    gate = _surface_gate(target, surface)
+    if gate is not None:
+        return gate
 
     allowed = sdk_modes_for(surface["id"])
     requested = raw.get("modes") if isinstance(raw.get("modes"), list) else []
@@ -1437,11 +1725,7 @@ async def compare(request: Request):
             "error": "Pick at least one of: %s for %s" % (", ".join(allowed), surface["label"]),
         }, status_code=400)
 
-    max_retries = raw.get("maxRetries")
-    if not isinstance(max_retries, (int, float)) or isinstance(max_retries, bool) \
-            or max_retries < 0 or max_retries > 5:
-        max_retries = 0
-    max_retries = int(max_retries)
+    max_retries = _max_retries(raw)
 
     outcomes = []
     for mode in modes:
@@ -1456,31 +1740,8 @@ async def compare(request: Request):
             outcomes.append(outcome)
             continue
 
-        base_url = target["profile"]["baseUrl"]
         try:
-            # Every client sends its credential the way it does by default (or
-            # as its docs sample does); the target's scheme picker steers raw
-            # HTTP only.
-            if mode in PYTHON_SDK_SCHEME:
-                # In-process, no subprocess: the official Python packages.
-                reported = run_sdk(
-                    mode, surface["id"], base_url, target["secret"],
-                    PYTHON_SDK_SCHEME[mode], raw.get("body"),
-                    timeout_ms=_config.timeout_ms, max_retries=max_retries)
-            elif mode in NODE_SDK_PACKAGES:
-                reported = run_probe(
-                    mode, surface["id"], raw.get("body"), base_url, target["secret"],
-                    max_retries=max_retries, timeout_ms=_config.timeout_ms)
-            elif mode in FRAMEWORK_MODES:
-                reported = run_framework(
-                    mode, surface["id"], base_url, target["secret"], raw.get("body"),
-                    timeout_ms=_config.timeout_ms, max_retries=max_retries)
-            elif mode in CLI_MODES:
-                reported = run_cli(
-                    mode, surface["id"], base_url, target["secret"], raw.get("body"),
-                    timeout_ms=_config.timeout_ms)
-            else:
-                raise ProbeUnavailable("the lab has no runner for %s yet" % mode)
+            reported = _run_client(mode, surface, target, raw.get("body"), max_retries)
         except ValueError as refused:
             # The runners' caller errors: a body that is not a JSON object, mostly.
             return LabJSON({"error": str(refused)}, status_code=400)
@@ -1496,15 +1757,7 @@ async def compare(request: Request):
             return LabJSON({"error": "SDK probe unavailable: %s" % unavailable},
                            status_code=503)
 
-        outcome = outcome_from_probe(reported, target["profile"],
-                                     target["keyAlias"], target["secret"])
-        for attempt in outcome["attempts"]:
-            # Contract C2, stamped here because the probe knows only the secret.
-            # Absent when no credential was presented, as on the engine's own calls.
-            if attempt.get("keyAlias") is not None:
-                attempt["credential"] = dict(target["credential"] or API_KEY_CREDENTIAL)
-            _store.add(attempt)
-        outcomes.append(outcome)
+        outcomes.append(_outcome_for(reported, target))
 
     return LabJSON({"surfaceId": surface["id"], "outcomes": outcomes})
 
@@ -1529,6 +1782,11 @@ async def usage_lookup(request: Request):
     found = _store.get(exchange_id)
     if found is None:
         return LabJSON({"error": "No such exchange in this session’s history"}, status_code=404)
+    # Only TokenShield writes usage records the lab can read. Another kind's
+    # exchange names its kind on the verdict; a TokenShield one names none.
+    kind = kind_of({"kind": (found.get("verdict") or {}).get("gatewayKind")})
+    if not supports(kind, "usageLookup"):
+        return LabJSON(feature_refusal(kind, "usageLookup"), status_code=400)
     profile_id = found.get("profileId")
     result = await asyncio.to_thread(
         lookup_usage, found, _config.clickhouse_for(profile_id), profile_id)

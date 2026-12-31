@@ -12,13 +12,21 @@ SDKs.
     NO_STREAM_MODES = frozenset({"go-openai"})
     CLI_SURFACES = {"curl": ("chat.completions", "responses"),
                     "go-openai": ("chat.completions",)}
-    run_cli(mode, surface_id, base_url, secret, body, timeout_ms=60000) -> outcome
+    run_cli(mode, surface_id, base_url, secret, body, timeout_ms=60000,
+            headers=None, sdk_base_url=None) -> outcome
     cli_versions() -> {"curl": "8.17.0", "go-openai": "v1.12.0"}
                       (None when curl or go is not on PATH)
 
 `base_url` is the gateway origin, without /v1. Both send
 `Authorization: Bearer <secret>`, as the samples do; with no secret,
 "missing-key" is sent, as run_sdk does.
+
+`sdk_base_url`, when given, replaces `<base_url>/v1` (a gateway kind's chat
+path minus /chat/completions, see engine/gateways.py): curl posts to it plus
+/chat/completions or /responses, and Go uses it as the client's base.
+`headers` are extra request headers (a gateway's key header, a profile's
+extra headers, a session id): more `header =` lines in curl's stdin config,
+and `option.WithHeader` in Go. Their names are left out of `sdkHeaders`.
 
 The outcome has run_sdk's shape (see engine/pysdk.py), so it goes straight
 into `outcome_from_probe`, and each attempt's `mode` is the mode id:
@@ -70,8 +78,8 @@ import subprocess
 import tempfile
 import threading
 
-from .probe import ProbeUnavailable
-from .pysdk import MISSING_KEY, OUR_HEADERS
+from .probe import ProbeUnavailable, check_headers
+from .pysdk import MISSING_KEY, OUR_HEADERS, ours
 from .redact import redact_headers, scrub_text
 from .transport import _now_iso, _try_parse_json, round2
 
@@ -85,8 +93,8 @@ CLI_SURFACES = {
     "go-openai": ("chat.completions",),
 }
 
-#: surface -> the path the curl sample posts to
-_CURL_PATHS = {"chat.completions": "/v1/chat/completions", "responses": "/v1/responses"}
+#: surface -> the path the curl sample posts to, after the OpenAI base (…/v1)
+_CURL_PATHS = {"chat.completions": "/chat/completions", "responses": "/responses"}
 
 #: curl's exit code for --max-time running out.
 _CURL_TIMED_OUT = 28
@@ -169,12 +177,16 @@ def _readable(stderr, key):
 
 # ── curl ───────────────────────────────────────────────────────────────────
 
-def _curl_config(key):
-    """The two headers as a curl config, read from stdin with `-K -`."""
+def _curl_config(key, headers=None):
+    """The headers as a curl config, read from stdin with `-K -`: the sample's
+    two, then any extra ones."""
     def quoted(value):
         return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
-    return "header = %s\nheader = %s\n" % (
-        quoted("Authorization: Bearer " + key), quoted("Content-Type: application/json"))
+    lines = ["header = %s" % quoted("Authorization: Bearer " + key),
+             "header = %s" % quoted("Content-Type: application/json")]
+    lines += ["header = %s" % quoted("%s: %s" % (name, value))
+              for name, value in (headers or {}).items()]
+    return "\n".join(lines) + "\n"
 
 
 def _verbose_lines(stderr):
@@ -228,12 +240,12 @@ def _http_failure(status, status_text, parsed, text):
     return failure
 
 
-def _run_curl(surface_id, base_url, key, body, timeout_ms):
+def _run_curl(surface_id, openai_base, key, body, timeout_ms, headers=None):
     curl = shutil.which("curl")
     if not curl:
         raise ProbeUnavailable("curl is not on PATH, so the curl client cannot run.")
 
-    url = base_url.rstrip("/") + _CURL_PATHS[surface_id]
+    url = openai_base + _CURL_PATHS[surface_id]
     body_text = json.dumps(body, ensure_ascii=False)
     stream = body.get("stream") is True
 
@@ -252,7 +264,7 @@ def _run_curl(surface_id, base_url, key, body, timeout_ms):
 
         started_at = _now_iso()
         try:
-            proc = subprocess.run(cmd, input=_curl_config(key).encode("utf-8"),
+            proc = subprocess.run(cmd, input=_curl_config(key, headers).encode("utf-8"),
                                   capture_output=True, timeout=timeout_ms / 1000.0 + 30)
         except FileNotFoundError:
             raise ProbeUnavailable("curl is not on PATH, so the curl client cannot run.")
@@ -350,10 +362,12 @@ def go_binary():
         return GO_BINARY
 
 
-def _run_go(surface_id, base_url, key, body, timeout_ms):
+def _run_go(surface_id, openai_base, key, body, timeout_ms, headers=None):
     binary = go_binary()
-    job = {"surface": surface_id, "baseUrl": base_url.rstrip("/") + "/v1",
+    job = {"surface": surface_id, "baseUrl": openai_base,
            "secret": key, "body": body, "timeoutMs": timeout_ms}
+    if headers:
+        job["headers"] = dict(headers)
     try:
         # Retries run inside the probe's own deadline, so this is only a backstop.
         proc = subprocess.run([binary], input=json.dumps(job).encode("utf-8"),
@@ -381,7 +395,8 @@ def _run_go(surface_id, base_url, key, body, timeout_ms):
 
 # ── entry point ────────────────────────────────────────────────────────────
 
-def run_cli(mode, surface_id, base_url, secret, body, timeout_ms=60000):
+def run_cli(mode, surface_id, base_url, secret, body, timeout_ms=60000,
+            headers=None, sdk_base_url=None):
     """Run one call through curl or the Go OpenAI SDK. See the module docstring."""
     if mode not in CLI_SURFACES:
         raise ValueError("mode must be one of: %s" % ", ".join(CLI_MODES))
@@ -392,11 +407,16 @@ def run_cli(mode, surface_id, base_url, secret, body, timeout_ms=60000):
     key = secret or MISSING_KEY
     if "\n" in key or "\r" in key:
         raise ValueError("the secret has a line break in it")
+    check_headers(headers)
+    openai_base = (sdk_base_url.rstrip("/") if sdk_base_url
+                   else base_url.rstrip("/") + "/v1")
 
     if mode in NO_STREAM_MODES:
         body = {k: v for k, v in body.items() if k != "stream"}
     if mode == "curl":
-        outcome = _run_curl(surface_id, base_url, key, body, timeout_ms)
+        outcome = _run_curl(surface_id, openai_base, key, body, timeout_ms, headers)
     else:
-        outcome = _run_go(surface_id, base_url, key, body, timeout_ms)
+        outcome = _run_go(surface_id, openai_base, key, body, timeout_ms, headers)
+    if headers and isinstance(outcome.get("sdkHeaders"), list):
+        outcome["sdkHeaders"] = [n for n in outcome["sdkHeaders"] if n not in ours(headers)]
     return _scrubbed(outcome, secret)
